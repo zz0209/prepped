@@ -4,7 +4,11 @@ import { INTERVIEW_FIELDS, INTERVIEW_ROUNDS } from './interview-fields.js';
 import { AUTO_TRANSLATION, NO_TRANSLATION, TRANSLATION_LANGUAGES } from './meeting-options.js';
 export { INTERVIEW_FIELDS, INTERVIEW_ROUNDS };
 
-export const SESSION_MODES = ['general', 'meeting', 'interview', 'media', 'presentation', 'research'] as const;
+// lecture: the person only listens (a lecture, a class, a seminar they attend); Prepped transcribes and translates,
+// and explains what was said or suggests questions to ask the speaker when the person asks.
+// pocket: pocket hints (server/pocket-hints.ts): a conversation in person or on a call where Prepped listens and, when
+// the other side brings up a company, field, trend or term, shows a short hint card with one sentence to say.
+export const SESSION_MODES = ['general', 'meeting', 'interview', 'media', 'presentation', 'research', 'lecture', 'pocket'] as const;
 export type SessionMode = typeof SESSION_MODES[number];
 export const jobPostingSourceSchema = z.object({
   url: z.url({ protocol: /^https?$/ }).max(2000).nullable(),
@@ -20,7 +24,7 @@ export const SETUP_FIELD_LIMITS: Record<string, number> = {
   agenda: AREA, decisions: AREA, goals: LINE,
   outlet: LINE, hostOrGuests: LINE, topic: AREA, audience: LINE,
   keyMessages: AREA, offLimitTopics: AREA, questionOutline: AREA,
-  title: LINE, abstract: AREA,
+  title: LINE, abstract: AREA, speaker: LINE, about: AREA,
 };
 // Setups saved before 0.7.1, when every text field took up to 12,000 characters, are kept as they were saved: the
 // schema takes that much, and parseSessionSetup holds a changed field to its limit.
@@ -67,7 +71,7 @@ export type OtherSide = typeof OTHER_SIDES[number];
 function otherSideField(fallback: OtherSide) {
   return z.enum(OTHER_SIDES).default(fallback).describe(`Where Prepped hears the other side; default ${fallback}. computer: a video call or call app on this computer${fallback === 'nearby' ? ', for a talk given in a video call' : ''}. nearby: the same room, or a phone on speaker beside the computer (one microphone hears both sides; the person holds a button while they answer).`);
 }
-export const DEFAULT_OTHER_SIDE: Record<SessionMode, OtherSide> = { general: 'computer', research: 'computer', interview: 'computer', meeting: 'computer', media: 'computer', presentation: 'nearby' };
+export const DEFAULT_OTHER_SIDE: Record<SessionMode, OtherSide> = { general: 'computer', research: 'computer', interview: 'computer', meeting: 'computer', media: 'computer', presentation: 'nearby', lecture: 'computer', pocket: 'nearby' };
 // `resumeId`: the person's resume that answers and preparation use as their background, in every type of meeting; null
 // when the person chose none. New meetings start with the most recently updated resume (server/groups.ts
 // newestResumeId); before 0.24.0 only interviews had one.
@@ -78,7 +82,9 @@ const style = {
   otherSide: otherSideField('computer'),
   resumeId: z.string().uuid().nullable().default(null).describe('The person\'s resume (resumes_list) that answers use as their background, in every meeting type. Left out, a new meeting takes the most recently changed one. A resume file the person gives: import it (resumes_import), write its content from the file with resumes_update (answers read the content; resumes_import with read has a model do it, paid), and give its id. null: the person wants none.'),
   translateInto: z.union([z.enum(TRANSLATION_LANGUAGES), z.literal(AUTO_TRANSLATION), z.literal(NO_TRANSLATION)]).nullable().optional()
-    .describe('The live translation of the other side during this meeting, on whichever computer runs it: "auto" translates into the app\'s interface language there (use it when the person asks for translation); a language code only when the person names that language; "none" for no translation') };
+    .describe('The live translation of the other side during this meeting, on whichever computer runs it: "auto" translates into the app\'s interface language there (use it when the person asks for translation); a language code only when the person names that language; "none" for no translation'),
+  // Pocket hints beside the answers (server/pocket-hints.ts); a pocket meeting always shows them.
+  pocketHints: z.boolean().default(false).describe('Pocket hints beside the answers: when the other side brings up a company, field, trend or term the person may not know well, a short hint card with one sentence to say. Default false; true when the person asks for hints or background on what the other side mentions. A pocket meeting always shows them.') };
 
 const text = z.string().trim().max(SAVED_LIMIT).default('');
 const describedText = (description: string) => text.describe(description);
@@ -118,10 +124,32 @@ export const sessionSetupSchema = z.discriminatedUnion('mode', [
     abstract: describedText('What the talk covers, in a few sentences, from the person, the deck or the paper.'),
     durationMinutes: z.number().int().min(1).max(240).nullable().default(null).describe('The talk\'s length in minutes, as the person or the invitation gives it; the outline\'s minutes add up to it. null: not known.'),
   }).strict(),
+  z.object({ mode: z.literal('lecture'), ...style,
+    title: describedText('The lecture\'s or course\'s title, from the person, the syllabus or the invitation.'),
+    speaker: describedText('Who speaks: the lecturer, teacher or speakers, with their field when given.'),
+    topic: describedText('What the lecture or class covers, in a few sentences: today\'s topic, the chapter, the reading.'),
+  }).strict(),
+  z.object({ mode: z.literal('pocket'), ...style, otherSide: otherSideField(DEFAULT_OTHER_SIDE.pocket),
+    about: describedText('What the person does, in their words: their work, business or field, so hints skip what they know and the sentence to say links to their own work. Example: "I run a shop selling Japanese accessories online."'),
+    goals: describedText('The conversation in a line or two, if the person says: who the other person is, what it is about, what they want from it. Example: "Lunch with a buyer from an Osaka furniture chain; I hope to sell to them."'),
+  }).strict(),
 ]).transform(setup => ({ ...setup, responseStyle: setup.responseStyle ?? {
   ...defaultResponseStyle(),
   length: setup.mode === 'interview' && setup.answerStyle === 'detailed' ? 'detailed' as const : 'balanced' as const,
-  behavioral: setup.mode === 'interview' && setup.answerStyle === 'star' ? 'star' as const : 'auto' as const,
+  // A lecture's and a pocket meeting's replies explain; they tell no story of the person's.
+  behavioral: setup.mode === 'interview' && setup.answerStyle === 'star' ? 'star' as const : setup.mode === 'lecture' || setup.mode === 'pocket' ? 'free' as const : 'auto' as const,
 } }));
 
 export type SessionSetup = z.infer<typeof sessionSetupSchema>;
+
+/**
+ * What an ended meeting shows of how the person spoke (server/session-stats.ts). In an interview, a talk or a media
+ * interview, speaking is what the person practises: `coaching` gives their share, pace, filler words and when each side
+ * spoke, and `longestAnswer` their longest answer where they answer questions (not a talk, not the host of a media
+ * interview). Every other type shows only how long they spoke.
+ */
+export function speechMeasures(setup: SessionSetup): { coaching: boolean; longestAnswer: boolean } {
+  if (setup.mode === 'interview') return { coaching: true, longestAnswer: true };
+  if (setup.mode === 'media') return { coaching: true, longestAnswer: setup.myRole !== 'interviewer' };
+  return { coaching: setup.mode === 'presentation', longestAnswer: false };
+}

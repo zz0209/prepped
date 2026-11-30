@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "prepped": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "prepped@latest",
+        "mcp"
+      ]
+    }
+  }
+}

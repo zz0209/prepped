@@ -1,0 +1,19 @@
+{
+  "name": "prepped",
+  "displayName": "Prepped",
+  "version": "0.40.0",
+  "description": "Set up interviews, meetings and talks in Prepped: meetings, weekly series, material, resumes and practice.",
+  "author": {
+    "name": "Shawn ZZ",
+    "url": "https://ai-overlay-alpha.fly.dev"
+  },
+  "homepage": "https://ai-overlay-alpha.fly.dev/docs/coding-agents/",
+  "repository": "https://github.com/zz0209/prepped",
+  "license": "MIT",
+  "keywords": [
+    "interview",
+    "meetings",
+    "presentation",
+    "mcp"
+  ]
+}

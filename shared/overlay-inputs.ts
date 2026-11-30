@@ -2,12 +2,17 @@ import { z } from 'zod';
 
 export const BUILTIN_ACTION_IDS = [
   'answer', 'screenshot', 'coding', 'say', 'recap', 'follow-up', 'agent-questions',
-  'shorter', 'detail', 'example', 'retry', 'translate',
+  'shorter', 'detail', 'example', 'retry', 'translate', 'explain',
 ] as const;
 export type BuiltinActionId = typeof BUILTIN_ACTION_IDS[number];
-export const TEMPLATE_KEYS = ['interview', 'coding', 'meeting', 'general', 'media', 'presentation', 'research'] as const;
+export const TEMPLATE_KEYS = ['interview', 'coding', 'meeting', 'general', 'media', 'presentation', 'research', 'lecture'] as const;
 export type TemplateKey = typeof TEMPLATE_KEYS[number];
 export const MAX_TEMPLATE_ACTIONS = 8;
+// The quick actions that have a global shortcut, by the shortcut's action name in the desktop settings: Answer and
+// Screenshot. A template without Answer that has Explain (a lecture's) gives Explain Answer's key.
+export function actionShortcuts(ids: readonly string[]): Record<string, string> {
+  return !ids.includes('answer') && ids.includes('explain') ? { explain: 'ask', screenshot: 'screenshot-ask' } : { answer: 'ask', screenshot: 'screenshot-ask' };
+}
 export const customActionId = z.string().regex(/^custom:[a-z0-9-]{1,40}$/);
 export const actionId = z.union([z.enum(BUILTIN_ACTION_IDS), customActionId]);
 export const quickActionsChange = z.partialRecord(

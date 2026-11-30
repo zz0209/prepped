@@ -26,15 +26,17 @@ For an existing npm-based MCP entry, change the package argument from `prepped` 
 
 When the desktop app is closed, the first request starts it in the background. Only its icon appears in the tray or menu bar.
 
+**AI apps on the web and phone (Claude, ChatGPT, Coze, Kimi, Cherry Studio and others).** Prepped online is an MCP server too, at `https://ai-overlay-alpha.fly.dev/mcp` (Streamable HTTP). Add it as a custom connector or remote MCP server. The app sends you to Prepped to sign in and allow it, with OAuth. An app that only takes a request header can use an access key from **Settings › Connections**: `Authorization: Bearer prepped_…`. Online, files come from links and text, and project folders are added in the desktop app.
+
 ## What your tool can do
 
-- Create, change, copy and delete meetings; read the transcript, questions and answers of a past one.
-- Set up weekly or monthly meetings, with material and a memory shared by every meeting in the series.
+- Create, change, copy and delete meetings; read the transcript, questions and answers of a past one. A pocket hints meeting (a dinner, a trade fair, a call) shows a card with a key point and a sentence to say when the other person brings up a field, a company or a trend; any other meeting can show the same cards beside its answers.
+- Set up weekly or monthly meetings with a default type, shared material and shared memory. Change a single occurrence to a presentation or lecture, even before its meeting is created.
 - Attach documents (PDF, DOCX, PPTX, TXT, Markdown), data files (CSV, TSV, XLSX, JSON, JSONL, NDJSON, Parquet, TIFF), web pages and notes. Prepped can calculate from the original data during a meeting. You can also add project folders and Git repositories for search.
 - Start, pause and check a meeting's preparation, and read the questions and answers it prepared.
 - Give a talk or a defense its slides, draft script and outline.
 - Set up meetings from calendar events, manage resumes, the question bank and interview practice.
-- Turn the settings people change most: live translation and its language, speech recognition, automatic preparation, how long to wait before answering.
+- Turn the settings people change most: live translation and its language, speech recognition, automatic preparation, how long to wait before answering, how often pocket hints come.
 
 Anything it sets, it can read back with the matching `_get` tool under the same names. `prepped --help` lists every operation.
 
@@ -50,6 +52,8 @@ Each tool has its own connection in a file only you can read: `%APPDATA%\prepped
 npm install -g prepped
 prepped whoami
 prepped groups create --name "Lab meeting" --type meeting --repeat weekly --days fri --time 14:00 --files ./lab/plan.md
+prepped groups get <group-id>
+prepped occurrences update <group-id> --start <scheduled-ISO-time> --type presentation
 prepped meetings list --status planned
 prepped --help
 ```

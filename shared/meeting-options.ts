@@ -13,3 +13,7 @@ export const TRANSLATION_LANGUAGES = [
   'pl', 'pt', 'pa', 'ro', 'ru', 'sr', 'sk', 'sl', 'es', 'sw', 'sv', 'tl', 'ta', 'te', 'th', 'tr', 'uk', 'ur', 'vi', 'cy',
 ] as const;
 export type TranslationLanguage = typeof TRANSLATION_LANGUAGES[number];
+// How often pocket hints come and the most characters of the topics never shown (shared/pocket-hints.ts, where the
+// frequencies' pace is), the choices a connected tool turns too (server/switches.ts).
+export const POCKET_FREQUENCIES = ['fewer', 'balanced', 'more'] as const;
+export const POCKET_SKIP_CHARS = 600;

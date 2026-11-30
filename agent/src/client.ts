@@ -1,4 +1,5 @@
 import { parse as parseDisposition } from 'content-disposition';
+import { z } from 'zod';
 import { version } from '../package.json';
 import { startDesktop, type Target } from './config.js';
 
@@ -10,8 +11,18 @@ export class PreppedError extends Error {
   }
 }
 
+/** What a failure says, for standard error and for an MCP tool's error. */
+export function failure(error: unknown) {
+  if (error instanceof z.ZodError) return { error: z.prettifyError(error), code: 'INVALID_INPUT', status: null };
+  if (error instanceof PreppedError) return { error: error.message, code: error.code, status: error.status };
+  return { error: (error as Error).message ?? String(error), code: null, status: null };
+}
+
 type Query = Record<string, string | number | boolean | undefined>;
 export type RequestOptions = { json?: unknown; form?: FormData; query?: Query };
+/** How a request reaches the service: fetch, or for Prepped's online MCP server its own service on the same machine
+ * (server/mcp-remote.ts). */
+export type Fetcher = (url: string, init: { method: string; headers: Record<string, string>; body?: string | FormData }) => Promise<Response>;
 
 /** Requests to one Prepped service with an agent's token (server/agent-tokens.ts). */
 export class Client {
@@ -20,7 +31,7 @@ export class Client {
   /** This client started the closed desktop app (src/operations.ts perform tells the person). */
   startedApp = false;
 
-  constructor(public target: Target) {}
+  constructor(public target: Target, private readonly fetcher: Fetcher = (url, init) => fetch(url, init)) {}
 
   private address(path: string, query?: Query): string {
     const url = new URL(path, `${this.target.url}/`);
@@ -35,7 +46,7 @@ export class Client {
     else if (options.json !== undefined) { body = JSON.stringify(options.json); headers['Content-Type'] = 'application/json'; }
     let response: Response;
     try {
-      response = await fetch(this.address(path, options.query), { method, headers, body });
+      response = await this.fetcher(this.address(path, options.query), { method, headers, body });
     } catch (error) {
       const reason = (error as { cause?: { code?: string } }).cause?.code;
       if (!this.target.desktop || reason !== 'ECONNREFUSED') throw new PreppedError(`Could not reach Prepped at ${this.target.url}: ${reason ?? (error as Error).message}`, null, 'UNREACHABLE');
@@ -44,7 +55,7 @@ export class Client {
       if (!started) throw new PreppedError('The Prepped desktop app is not running on this computer. Open Prepped and try again.', null, 'DESKTOP_NOT_RUNNING');
       this.target = { ...this.target, url: started };
       this.startedApp = true;
-      response = await fetch(this.address(path, options.query), { method, headers, body });
+      response = await this.fetcher(this.address(path, options.query), { method, headers, body });
     }
     if (!response.ok) {
       const text = await response.text();

@@ -7,13 +7,16 @@ import { SESSION_MODES, SETUP_FIELD_LIMITS, sessionSetupSchema, type SessionMode
 import { LANGUAGE_CODES } from '../../shared/languages.js';
 import { ANSWER_FRAMES, FRAME_IDS, defaultFrame } from '../../shared/answer-frames.js';
 import { DIFFICULTIES, QUESTION_CATEGORIES } from '../../shared/question-categories.js';
-import { ANSWER_EFFORTS, ANSWER_MODES, ANSWER_WAITS, TRANSLATION_LANGUAGES } from '../../shared/meeting-options.js';
+import { ANSWER_EFFORTS, ANSWER_MODES, ANSWER_WAITS, POCKET_FREQUENCIES, POCKET_SKIP_CHARS, TRANSLATION_LANGUAGES } from '../../shared/meeting-options.js';
 import { MATERIAL_LIMITS, TEXT_LIMITS } from '../../shared/text-limits.js';
 import { dataExtensions } from '../../shared/data-formats.js';
 import { JOB_STAGES } from '../../shared/job-target.js';
 import { hasMeetingLimit, NO_MEETING_LIMIT_MICRO } from '../../shared/meeting-limit.js';
 import { costForCredits, creditsForCost } from '../../shared/credit-units.js';
 import { appearanceChange, quickActionsChange } from '../../shared/overlay-inputs.js';
+import { CUSTOM_WORD_CHARS, CUSTOM_WORDS_MAX } from '../../shared/custom-words.js';
+import { EXPORT_TYPES, exportFileName, fullDate, prepareExport, transcriptDocx, transcriptText } from '../../shared/transcript-export.js';
+import { blockText, transcriptBlocks, type BlockPiece } from '../../shared/transcript-blocks.js';
 
 // Every operation an agent can ask of Prepped, once: its name, what it does, its input and the HTTP requests it makes
 // (docs/API.md). The command line (src/cli.ts) makes each a subcommand and the MCP server (src/mcp.ts) a tool, so the two
@@ -21,7 +24,34 @@ import { appearanceChange, quickActionsChange } from '../../shared/overlay-input
 
 /** read: changes nothing; write: creates or changes; delete: removes; paid: spends the account's credits. */
 export type Effect = 'read' | 'write' | 'delete' | 'paid';
-export type Context = { client: () => Promise<Client>; cwd: string; timeZone: string; now: () => Date };
+/**
+ * The files an operation reads and writes. The command line and the MCP server on the person's computer use files on
+ * it (localFiles); Prepped's online MCP server (server/mcp-remote.ts) reads files from the https addresses the agent
+ * gives and returns an exported file in the result.
+ */
+export type FileAccess = {
+  /** The file `ref` names, refused with `tooLarge` (given its size when known) when it is larger than `maxBytes`. */
+  read(ref: string, maxBytes: number, tooLarge: (shown: string, bytes: number | null) => string): Promise<{ name: string; data: Buffer<ArrayBuffer>; shown: string }>;
+  /** A downloaded file, saved under `name` or where `output` says. */
+  save(name: string, data: Buffer, type: string, output?: string): Promise<Record<string, unknown>>;
+};
+export const localFiles = (cwd: string): FileAccess => ({
+  async read(ref, maxBytes, tooLarge) {
+    const full = path.resolve(cwd, ref);
+    const { size } = await stat(full);
+    if (size > maxBytes) throw new PreppedError(tooLarge(full, size));
+    return { name: path.basename(full), data: await readFile(full), shown: full };
+  },
+  async save(name, data, _type, output) {
+    const given = output ? path.resolve(cwd, output) : cwd;
+    const target = path.extname(given) ? given : path.join(given, name);
+    await writeFile(target, data);
+    return { path: target, bytes: data.length };
+  },
+});
+// `timeZone`: the person's, null where it is not known (online), so a local time needs its zone given.
+export type Context = { client: () => Promise<Client>; cwd: string; timeZone: string | null; now: () => Date; files?: FileAccess };
+const filesOf = (context: Context) => context.files ?? localFiles(context.cwd);
 export type Operation = {
   name: string; title: string; description: string; effect: Effect;
   /** The input field the command line takes as its first plain argument (`prepped meetings get <id>`). */
@@ -36,7 +66,7 @@ function operation<S extends z.ZodRawShape>(spec: Omit<Operation, 'input' | 'run
 
 // Inputs used by many operations.
 const uuid = (what: string) => z.string().uuid().describe(`The ${what}'s id`);
-const type = z.enum(SESSION_MODES).describe('Meeting type, chosen from what the meeting is for the person. interview: a job interview of theirs, a recruiter call or a mock interview. meeting: a team, lab or project meeting, a 1:1, a client or sales call. presentation: a talk, defense, demo or pitch they give. media: the press or a podcast interviews them, or they host one. research: they interview users or customers for research. general: anything else.');
+const type = z.enum(SESSION_MODES).describe('Meeting type, chosen from what the meeting is for the person. interview: a job interview of theirs, a recruiter call or a mock interview. meeting: a team, lab or project meeting, a 1:1, a client or sales call. presentation: a talk, defense, demo or pitch they give. media: the press or a podcast interviews them, or they host one. research: they interview users or customers for research. lecture: they only listen, as at a lecture, a class, an open course or a seminar they sit in on; Prepped transcribes and translates, and explains or suggests questions for the speaker only when they ask, never answering for them. pocket: pocket hints, a conversation in person or on a call where they cannot look things up (a dinner, a trade fair, a call with someone from another field); the phone or computer hears the room, and when the other person brings up a field, a company, a term or a trend, a card shows its key point and one sentence to say, with its sources; setup.about is what the person does, which the hints skip and link to. Any other type shows the same cards beside its answers with setup.pocketHints true. general: anything else.');
 const setup = z.record(z.string(), z.unknown()).describe('The fields of the meeting type (agenda, goals, myRole for a meeting; company, role, round, jobDescription for an interview; …). The `types` operation gives every field with how to choose it, its default and its limit. Give the fields the person\'s words or files support and leave the others to their defaults. Given fields replace those fields only.');
 const start = z.string().describe('When the meeting starts: local time as 2026-11-06T14:00 in timeZone, or an ISO time with its offset (2026-11-06T19:00:00Z)');
 const timeZone = z.string().describe('IANA time zone such as America/New_York or Asia/Shanghai; this computer\'s time zone when left out. Give it only when the person names another zone for the meeting.');
@@ -93,6 +123,76 @@ const MATERIAL_TYPES = ['.pdf', '.docx', '.pptx', '.txt', '.md', ...dataExtensio
 const DECK_TYPES = ['.pptx', '.pdf'];
 const DECK_BYTES = 80 * 1024 * 1024;
 const SCRIPT_TYPES = ['.txt', '.md', '.docx', '.pdf'];
+const SCRIPT_BYTES = DECK_BYTES;
+// A calendar invitation (server/calendar.ts) and a resume file (server/resumes.ts) as the service takes them.
+const INVITATION_BYTES = 2 * 1024 * 1024;
+const RESUME_BYTES = 8 * 1024 * 1024;
+// A meeting held elsewhere (server/meeting-import.ts): its transcript as captions or as text.
+const IMPORT_TYPES = ['.vtt', '.srt', '.txt', '.md'];
+const IMPORT_BYTES = 8 * 1024 * 1024;
+const IMPORT_BATCH = 25;
+// A recording the desktop app transcribes (desktop/recording-import.cjs, which lists the same types).
+const RECORDING_TYPES = ['.mp3', '.m4a', '.aac', '.wav', '.ogg', '.oga', '.opus', '.flac', '.webm', '.mp4', '.mov', '.weba'];
+// A time span's end for meetings_list and meetings_search: a date (its start in the zone), a local time, an ISO time, or now.
+const spanBound = z.string().describe('A date (2026-11-02), a local time (2026-11-02T09:00) in timeZone, an ISO time, or "now"');
+function timeBound(context: Context, text: string | undefined, zone: string | undefined): number | undefined {
+  if (text === undefined) return undefined;
+  if (text.trim().toLowerCase() === 'now') return context.now().getTime();
+  return Date.parse(instant(/^\d{4}-\d{2}-\d{2}$/.test(text.trim()) ? `${text.trim()}T00:00` : text, zoneOf(context, zone)));
+}
+/** A meeting's notes: the newest complete ones, or null. */
+const notesOf = (detail: { messages: any[] }) => [...detail.messages].reverse().find(message => message.role === 'assistant' && message.kind === 'notes' && message.status === 'complete')?.content ?? null;
+/**
+ * A meeting's record as a document, built as the meeting page's Export builds it (shared/transcript-export.ts): each
+ * speaker's continuous speech one turn (shared/transcript-blocks.ts), with its clock time in `zone` (UTC online when
+ * the person's is not given). markdown adds the notes, the questions and answers Prepped wrote and the pocket hints it showed.
+ */
+async function meetingDocument(context: Context, detail: any, format: 'markdown' | 'text' | 'docx', given: string | undefined, output: string | undefined) {
+  const session = detail.session;
+  const zone = given || context.timeZone ? zoneOf(context, given) : 'UTC';
+  const speakerOf = (piece: any) => piece.source === 'microphone' ? 'You' : piece.source === 'manual' ? 'Added text'
+    : piece.speakerName ?? (piece.speaker?.label ? piece.speaker.label : 'Other side');
+  const lines = transcriptBlocks(detail.transcripts as (BlockPiece & { createdAt: string })[]).map(block => ({ at: block[0]!.createdAt, speaker: speakerOf(block[0]), mine: block[0]!.source === 'microphone', text: blockText(block) }));
+  const notes = notesOf(detail);
+  if (!lines.length && format !== 'markdown') throw new PreppedError('This meeting has no transcript to export.', 409, 'EMPTY');
+  const words = { locale: 'en-US', timeZone: zone, transcript: 'Transcript', participants: 'Participants' };
+  const prepared = lines.length ? prepareExport({ title: session.title, startedAt: session.startedAt, endedAt: session.endedAt, participants: session.participants, lines }, words) : null;
+  if (format === 'text') return { text: transcriptText(prepared!), timeZone: zone };
+  if (format === 'docx') return { saved: await filesOf(context).save(exportFileName(prepared!, 'docx'), Buffer.from(await transcriptDocx(prepared!)), EXPORT_TYPES.docx, output), timeZone: zone };
+  // Questions and answers in the order asked; the request behind the notes is Prepped's own, left out with them.
+  const messages = detail.messages as any[];
+  const asked = messages.filter((message, index) => message.status === 'complete' && message.kind !== 'notes' && !(message.role === 'user' && messages[index + 1]?.kind === 'notes'));
+  const out = [`# ${session.title}`, ''];
+  if (prepared) out.push(prepared.when, ...(prepared.participants ? ['', prepared.participants] : []), '');
+  if (notes) out.push(notes.trim(), '');
+  if (prepared) {
+    out.push('## Transcript', '');
+    let day = prepared.turns[0]!.day;
+    for (const turn of prepared.turns) {
+      if (turn.day !== day) { out.push(`### ${fullDate(turn.at, words)}`, ''); day = turn.day; }
+      out.push(`**${turn.speaker}** · ${turn.time}  `, turn.text, '');
+    }
+  }
+  if (asked.length) {
+    out.push('## Questions and answers', '');
+    for (const message of asked) out.push(message.role === 'user' ? `**Question:** ${message.content.trim()}` : message.content.trim(), '');
+  }
+  // The cards the meeting showed, in the order they came (a service before 0.38.9 sends none).
+  const hints = (detail.pocketHints ?? []) as { topic: string; headline: string; facts: string[]; line: string; sources: { url: string; title: string }[]; createdAt: string }[];
+  if (hints.length) {
+    // The same clock as the transcript's turns.
+    const clockOf = new Intl.DateTimeFormat('en-US', { timeZone: zone, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+    out.push('## Pocket hints', '');
+    for (const hint of hints) {
+      out.push(`**${hint.topic}** · ${clockOf.format(new Date(hint.createdAt))}  `, hint.headline, '');
+      for (const fact of hint.facts) out.push(`- ${fact}`);
+      if (hint.facts.length) out.push('');
+      if (hint.line) out.push(`Say: ${hint.line}`, '');
+      if (hint.sources.length) out.push(`Sources: ${hint.sources.map(source => `[${source.title || source.url}](${source.url})`).join(', ')}`, '');
+    }
+  }
+  return { markdown: `${out.join('\n').trimEnd()}\n`, timeZone: zone };
+}
 const newSectionId = () => crypto.randomUUID().replaceAll('-', '').slice(0, 12);
 const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
 
@@ -100,6 +200,7 @@ const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
 const ZONES = new Set([...Intl.supportedValuesOf('timeZone'), 'UTC']);
 function zoneOf(context: Context, given?: string): string {
   const zone = given ?? context.timeZone;
+  if (!zone) throw new PreppedError('Give timeZone, the person\'s IANA time zone such as America/New_York or Asia/Shanghai: Prepped online does not know where the person is. Ask the person when nothing they said or wrote shows it.');
   if (!ZONES.has(zone)) throw new PreppedError(`Unknown time zone "${zone}". Use an IANA name such as America/New_York or Asia/Shanghai.`);
   return zone;
 }
@@ -173,10 +274,9 @@ type Material = { parts: { blob: Blob; name: string }[]; urls: string[] };
 async function readMaterial(context: Context, input: { files?: string[]; urls?: string[]; text?: string; textName?: string }): Promise<Material> {
   const parts: Material['parts'] = [];
   for (const file of input.files ?? []) {
-    const full = path.resolve(context.cwd, file);
-    if (!MATERIAL_TYPES.includes(path.extname(full).toLowerCase())) throw new PreppedError(`${full}: supported material files are ${MATERIAL_TYPES.join(', ')}.`);
-    if ((await stat(full)).size > 8 * 1024 * 1024) throw new PreppedError(`${full}: each material upload can be up to 8 MiB.`);
-    parts.push({ blob: new Blob([await readFile(full)]), name: path.basename(full) });
+    const { name, data, shown } = await filesOf(context).read(file, 8 * 1024 * 1024, where => `${where}: each material upload can be up to 8 MiB.`);
+    if (!MATERIAL_TYPES.includes(path.extname(name).toLowerCase())) throw new PreppedError(`${shown}: supported material files are ${MATERIAL_TYPES.join(', ')}.`);
+    parts.push({ blob: new Blob([data]), name });
   }
   if (input.text !== undefined) {
     const name = input.textName ?? 'notes.md';
@@ -222,7 +322,7 @@ function ownerOf(input: { meeting?: string; group?: string }): string {
 const meetingOut = ({ mode, scheduledAt, groupId, answerMode, saveHistory, sessionLimitMicro, serviceTier, reasoningEffort, costMicro, costCredits: _credits, sessionLimitCredits: _limitCredits, ...session }: any) => ({
   ...session, type: mode, start: scheduledAt, group: groupId, answers: answerMode, keepRecord: saveHistory,
   limitCredits: hasMeetingLimit(sessionLimitMicro) ? creditsForCost(sessionLimitMicro) : null, speed: serviceTier, reasoning: reasoningEffort ?? 'default', creditsUsed: creditsForCost(costMicro) });
-const meetingBrief = (session: any) => ({ id: session.id, title: session.title, type: session.mode, status: session.status, start: session.scheduledAt,
+const meetingBrief = (session: any) => ({ id: session.id, title: session.title, type: session.mode, status: session.status, start: session.scheduledAt, startedAt: session.startedAt ?? null, endedAt: session.endedAt ?? null,
   group: session.groupId, purpose: session.purpose, participants: session.participants, model: session.model, ...(session.calendar ? { calendar: session.calendar } : {}), updatedAt: session.updatedAt });
 // A group's repeat rule (server/series.ts) as groups_create and groups_update take it.
 function repeatOut(rule: { frequency: 'weekly' | 'monthly'; interval: number; weekdays: number[]; start: string; minutes: number; timeZone: string } | null) {
@@ -330,7 +430,9 @@ const settingsOut = ({ account, device }: any) => ({
   autoPrepare: account.autoPrepare.on, endAfterSilenceMinutes: account.endAfterSilenceMinutes, answerWait: account.answerWait,
   translation: device?.translation?.on ?? null, translateInto: device?.translation?.into ?? null, translateMe: device?.translation?.translateMe ?? null, recognition: device?.recognition ?? null,
   searchForOtherComputers: device?.searchForOtherComputers ?? null, overlay: device?.overlay ?? null,
-  quickActions: account.quickActions ?? null, translateButton: account.translateButton ?? null,
+  quickActions: account.quickActions ?? null, translateButton: account.translateButton ?? null, customWords: account.customWords ?? null,
+  // A service before 0.40.0 sends none.
+  pocketHints: account.pocketHints ?? null,
   hideFromScreenShare: device?.hideFromScreenShare ?? null, meetingDetection: device?.meetingDetection ?? null, otherSideInRoom: device?.otherSideInRoom ?? null,
 });
 const sectionInput = z.object({
@@ -383,7 +485,7 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'types', title: 'Meeting types and their fields', effect: 'read', positional: 'type',
-    description: 'The six meeting types and the setup fields each takes (with allowed values, defaults and length limits), as JSON Schema. Use it to fill `setup` in meetings_create, groups_create and their updates.',
+    description: `The ${SESSION_MODES.length} meeting types (${SESSION_MODES.join(', ')}) and the setup fields each takes (with allowed values, defaults and length limits), as JSON Schema. Use it to fill \`setup\` in meetings_create, groups_create and their updates.`,
     input: { type: type.optional() },
     async run(_context, input) { return { types: describeTypes(input.type) }; },
   }),
@@ -391,7 +493,7 @@ export const OPERATIONS: Operation[] = [
   // The switches people turn most (server/switches.ts): the account's, and in the desktop app this computer's.
   operation({
     name: 'settings_get', title: 'Show the switches', effect: 'read',
-    description: 'Read back the settings that settings_update accepts. Account settings include automatic preparation, silence timeout, answer wait, quickActions by meeting type and translateButton. Desktop settings include translation, language, recognition, screen-sharing protection, meeting detection, room audio, searchForOtherComputers and overlay appearance (layout, glass, size, colors, opacity and matching preset, null for custom colors). Device values are null on the web. Read meeting-specific switches with meetings_get.',
+    description: 'Read back the settings that settings_update accepts. Account settings include automatic preparation, silence timeout, answer wait, quickActions by meeting type, translateButton, customWords (the words speech recognition spells right in every meeting) and pocketHints (how often hints come, their language and the topics to skip). Desktop settings include translation, language, recognition, screen-sharing protection, meeting detection, room audio, searchForOtherComputers and overlay appearance (layout, glass, size, colors, opacity and matching preset, null for custom colors). Device values are null on the web. Read meeting-specific switches with meetings_get.',
     input: {},
     async run(context) { return settingsOut(await (await context.client()).request('GET', '/api/settings/switches')); },
   }),
@@ -405,7 +507,13 @@ export const OPERATIONS: Operation[] = [
       quickActions: quickActionsChange.optional().describe('Account-wide ordered overlay actions by meeting type. Supply 1–8 action IDs, or null to restore that type’s defaults.'),
       translateButton: z.boolean().optional().describe('Show the Translate quick action in meeting types whose action list includes it.'),
       endAfterSilenceMinutes: z.number().int().min(1).max(60).nullable().optional().describe('End a meeting after this many minutes without speech or use; null: never'),
+      customWords: z.array(z.string().min(2).max(CUSTOM_WORD_CHARS)).max(CUSTOM_WORDS_MAX).optional().describe(`The words speech recognition spells right in every meeting, replacing the list: names, products, acronyms and terms of the person's field that it would mishear, at most ${CUSTOM_WORDS_MAX}. Read the list with settings_get and give it whole with the words added or taken out. A meeting's own names and terms (its participants, setup and material) need not be here: Prepped gives them by itself.`),
       answerWait: z.enum(ANSWER_WAITS).optional().describe('How long the other side\'s pause lasts before their turn counts as finished and is answered: quick (0.8 s), balanced (1.5 s, the default) or patient (2.5 s, for people who pause mid-question)'),
+      pocketHints: z.object({
+        frequency: z.enum(POCKET_FREQUENCIES).optional().describe('fewer, balanced (the default) or more hints'),
+        language: z.union([z.literal('meeting'), z.enum(LANGUAGE_CODES)]).optional().describe('The hints\' language: meeting (the default) follows the meeting\'s answer language; auto the language of the conversation; or a code such as zh or en'),
+        skip: z.string().max(POCKET_SKIP_CHARS).optional().describe('Topics never to show a hint on, one per line or separated by commas, replacing the list: read it with settings_get and give it whole'),
+      }).strict().optional().describe('Pocket hints in every meeting that shows them (pocket meetings, and others with setup.pocketHints): how often they come, their language and the topics to skip. Only the fields given change.'),
       translation: z.boolean().optional().describe('Show the live translation beside the overlay (desktop app)'),
       translateInto: z.enum(TRANSLATION_LANGUAGES).optional().describe('The language the translation is written in, such as zh, en or ja'),
       translateMe: z.boolean().optional().describe('Translate the person\'s own speech too, not only the other side\'s'),
@@ -421,9 +529,9 @@ export const OPERATIONS: Operation[] = [
         ...(input.hideFromScreenShare !== undefined ? { hideFromScreenShare: input.hideFromScreenShare } : {}), ...(input.meetingDetection !== undefined ? { meetingDetection: input.meetingDetection } : {}),
         ...(input.otherSideInRoom !== undefined ? { otherSideInRoom: input.otherSideInRoom } : {}) };
       return settingsOut(await (await context.client()).request('PATCH', '/api/settings/switches', { json: {
-        quickActions: input.quickActions, translateButton: input.translateButton,
+        quickActions: input.quickActions, translateButton: input.translateButton, ...(input.customWords ? { customWords: input.customWords } : {}),
         ...(input.autoPrepare !== undefined ? { autoPrepare: { on: input.autoPrepare } } : {}), ...(input.endAfterSilenceMinutes !== undefined ? { endAfterSilenceMinutes: input.endAfterSilenceMinutes } : {}),
-        ...(input.answerWait ? { answerWait: input.answerWait } : {}), ...(Object.keys(device).length ? { device } : {}),
+        ...(input.answerWait ? { answerWait: input.answerWait } : {}), ...(input.pocketHints ? { pocketHints: input.pocketHints } : {}), ...(Object.keys(device).length ? { device } : {}),
       } }));
     },
   }),
@@ -446,15 +554,53 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'meetings_list', title: 'List meetings', effect: 'read',
-    description: 'The account\'s meetings, newest change first, with their type, status (planned, live, completed), time, group and purpose.',
-    input: { status: z.enum(['planned', 'live', 'completed']).optional(), group: uuid('group').optional(), search: z.string().max(200).optional().describe('Words in the title or purpose'),
+    description: 'The account\'s meetings with their type, status (planned, live, completed), time, group, purpose and participants: newest change first, or by time with sort start (soonest first from a given from, latest first otherwise). from and to keep the meetings of a time span, such as this week\'s or the ones still to come (from now); participant keeps those with a person. To find meetings by what was said or written in them, use meetings_search.',
+    input: { status: z.enum(['planned', 'live', 'completed']).optional(), group: uuid('group').optional(), search: z.string().max(200).optional().describe('Words in the title, purpose or participants'),
+      participant: z.string().min(1).max(120).optional().describe('Only meetings with this person: a name, or part of one, as in their participants'),
+      from: spanBound.optional().describe('Only meetings at or after this time: a date (2026-11-02), a local time (2026-11-02T09:00) in timeZone, an ISO time, or "now" for those still to come'),
+      to: spanBound.optional().describe('Only meetings before this time, written as from is'),
+      timeZone: timeZone.optional(),
+      sort: z.enum(['updated', 'start']).optional().describe('updated (default): newest change first. start: by the meeting\'s time, soonest first when from is given, latest first otherwise; meetings without a time last'),
       limit: z.number().int().min(1).max(200).optional().describe('At most this many (default 50)') },
     async run(context, input) {
       const { sessions } = await (await context.client()).request('GET', '/api/sessions');
       const words = input.search?.toLowerCase();
+      const person = input.participant?.toLowerCase();
+      const from = timeBound(context, input.from, input.timeZone), to = timeBound(context, input.to, input.timeZone);
+      // A meeting's time: when it started, or when it is planned.
+      const timeOf = (session: any) => { const at = session.startedAt ?? session.scheduledAt; return at ? Date.parse(at) : null; };
       const found = (sessions as any[]).filter(session => (!input.status || session.status === input.status) && (!input.group || session.groupId === input.group)
-        && (!words || `${session.title} ${session.purpose}`.toLowerCase().includes(words)));
+        && (!words || `${session.title} ${session.purpose} ${(session.participants as string[]).join(' ')}`.toLowerCase().includes(words))
+        && (!person || (session.participants as string[]).some(name => name.toLowerCase().includes(person)))
+        && (from === undefined && to === undefined || (() => { const at = timeOf(session); return at !== null && (from === undefined || at >= from) && (to === undefined || at < to); })()));
+      if (input.sort === 'start') found.sort((a, b) => { const x = timeOf(a), y = timeOf(b); return x === null ? (y === null ? 0 : 1) : y === null ? -1 : from !== undefined ? x - y : y - x; });
       return { meetings: found.slice(0, input.limit ?? 50).map(meetingBrief), total: found.length };
+    },
+  }),
+  operation({
+    name: 'meetings_search', title: 'Search what was said and written in meetings', effect: 'read',
+    description: 'Finds words across every meeting\'s record: its title, purpose and participants, what was said (each line with who said it and how far into the meeting), its notes, and the questions and answers Prepped wrote in it. Each meeting found has up to three excerpts with the words in **bold**. A whole question works as well as key words: meetings holding the rarer of its words, and more of them, come first; "quotes" keep a phrase together; words are matched inside longer ones, and a word spelled one letter off still finds it. Time words in the query, in any language ("pricing last week", "上周 定价", "budget Nov 17"), keep the meetings held then, read in timeZone (span in the result says how); a query of time words alone lists those meetings. from, to and participant narrow it the same way, to a time span or to meetings with a person. To answer a question across meetings ("what did we decide about pricing?"), search with its key words, read the meetings that matter with meetings_record, and answer with each fact\'s source: the meeting\'s title and date, and the minute it was said.',
+    input: { query: z.string().min(1).max(200).describe('The words to find, such as pricing decision or "launch date"'), group: uuid('group').optional().describe('Only meetings of this session group'),
+      type: type.optional().describe('Only meetings of this type'), limit: z.number().int().min(1).max(100).optional().describe('At most this many meetings (default 20)'),
+      from: spanBound.optional().describe('Only meetings held at or after this time, such as last Monday\'s date for "last week": a date (2026-11-02), a local time in timeZone, an ISO time, or "now"'),
+      to: spanBound.optional().describe('Only meetings held before this time, written as from is'), timeZone: timeZone.optional(),
+      participant: z.string().min(1).max(120).optional().describe('Only meetings with this person: a participant, or a speaker named in the transcript (a name or part of one)') },
+    async run(context, input) {
+      const from = timeBound(context, input.from, input.timeZone), to = timeBound(context, input.to, input.timeZone);
+      // Time words in the query are read in the person's zone; online, where it is not known, only when timeZone is given.
+      const zone = input.timeZone ?? context.timeZone;
+      const found = await (await context.client()).request('GET', '/api/sessions/search', { query: { q: input.query, ...(input.limit ? { limit: String(input.limit) } : {}), ...(input.group ? { group: input.group } : {}), ...(input.type ? { type: input.type } : {}),
+        ...(from !== undefined ? { from: new Date(from).toISOString() } : {}), ...(to !== undefined ? { to: new Date(to).toISOString() } : {}), ...(input.participant ? { participant: input.participant } : {}),
+        ...(zone ? { timeZone: zoneOf(context, zone) } : {}) } });
+      const bold = (text: string, marks: [number, number][]) => marks.reduceRight((out, [start, end]) => `${out.slice(0, start)}**${out.slice(start, end)}**${out.slice(end)}`, text);
+      const minute = (seconds: number | null | undefined) => seconds == null ? null : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+      return { total: found.total, ...(found.span ? { span: { from: found.span.from, to: found.span.to, readFrom: found.span.words, searchedWords: found.words } } : {}), meetings: (found.results as any[]).map(hit => ({
+        id: hit.meeting.id, title: hit.meeting.title, type: hit.meeting.mode, status: hit.meeting.status, start: hit.meeting.startedAt ?? hit.meeting.scheduledAt, group: hit.meeting.groupId, participants: hit.meeting.participants,
+        matchedPieces: hit.pieces,
+        excerpts: (hit.matches as any[]).map(match => ({ where: match.field, text: bold(match.text, match.marks),
+          ...(match.field === 'transcript' ? { speaker: match.mine ? 'me' : match.speaker ?? 'other side', intoMeeting: minute(match.offsetSeconds), at: match.at } : {}),
+          ...(match.messageId ? { at: match.at } : {}) })),
+      })) };
     },
   }),
   operation({
@@ -475,12 +621,13 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'meetings_record', title: 'Read a meeting\'s record', effect: 'read', positional: 'meeting',
-    description: 'What was said and answered in a meeting: the transcript by speaker turn, and every question, answer and note Prepped wrote. format markdown gives the same as one Markdown text.',
-    input: { meeting: uuid('meeting'), format: z.enum(['json', 'markdown']).optional().describe('json (default) or markdown') },
+    description: 'What was said and answered in a meeting: the transcript by speaker turn, every question, answer and note Prepped wrote, and the pocket hints it showed (each card\'s topic, key point, facts, sentence to say, sources and the words that brought it up). As a document to read or send: format markdown (title, time, participants, the notes, the transcript with a time and a speaker on each turn, then the questions and answers and the pocket hints), text (the transcript as the meeting page\'s Export › Plain text gives it, for pasting into another AI tool or a chat) or docx (its Word document, saved to output). Times are shown in timeZone.',
+    input: { meeting: uuid('meeting'), format: z.enum(['json', 'markdown', 'text', 'docx']).optional().describe('json (default), markdown, text or docx'),
+      timeZone: timeZone.optional(), output: z.string().optional().describe('docx: the file or folder to save it in (default: the current folder)') },
     async run(context, input) {
       const client = await context.client();
-      if (input.format === 'markdown') return { markdown: (await client.download(`/api/sessions/${input.meeting}/export`)).data.toString('utf8') };
       const detail = await client.request('GET', `/api/sessions/${input.meeting}`);
+      if (input.format && input.format !== 'json') return meetingDocument(context, detail, input.format, input.timeZone, input.output);
       const session = detail.session;
       return {
         meeting: { id: session.id, title: session.title, type: session.mode, status: session.status, startedAt: session.startedAt, endedAt: session.endedAt, participants: session.participants },
@@ -488,7 +635,130 @@ export const OPERATIONS: Operation[] = [
         // Pieces saved outside a turn (typed by hand, or before turns existed).
         otherTranscript: (detail.transcripts as any[]).filter(piece => !piece.turnId).map(piece => ({ source: piece.source, at: piece.createdAt, text: piece.text })),
         messages: (detail.messages as any[]).map(message => ({ role: message.role === 'user' ? 'question' : 'answer', kind: message.kind, text: message.content, status: message.status, model: message.model ?? null, at: message.createdAt })),
+        notes: notesOf(detail),
+        // A service before pocket hints (0.38.9) sends none.
+        pocketHints: ((detail.pocketHints ?? []) as any[]).map(hint => ({ topic: hint.topic, headline: hint.headline, facts: hint.facts, say: hint.line, sources: hint.sources, heard: hint.quote, at: hint.createdAt })),
       };
+    },
+  }),
+  operation({
+    name: 'meetings_notes', title: 'Read or write a meeting\'s notes', effect: 'write', positional: 'meeting',
+    description: 'A meeting\'s notes: what was decided, the action items and the main points, in the sections of its type\'s notes template (as the meeting page\'s Notes tab shows them). write true has Prepped write them when the meeting has none yet, as the Notes tab\'s Create meeting notes does: free for an ended meeting, from its transcript; a live meeting\'s notes spend credits and need the paid permission. Writing takes a minute or so: the result says writing, and meetings_notes without write gives them once done. markdown gives notes you wrote yourself, and they become the meeting\'s notes in place of the ones it has: to have them rewritten as the person asks ("shorter", "for the client", "only the decisions"), read the meeting with meetings_record, write them, and give them here.',
+    input: { meeting: uuid('meeting'), write: z.boolean().optional().describe('Write the notes when the meeting has none (default false: only read them)'),
+      markdown: z.string().min(1).max(TEXT_LIMITS.question * 10).optional().describe('Notes you wrote, in Markdown, to keep as the meeting\'s notes') },
+    async run(context, input) {
+      const client = await context.client();
+      const read = async () => {
+        const detail = await client.request('GET', `/api/sessions/${input.meeting}`);
+        return { meeting: { id: detail.session.id, title: detail.session.title, status: detail.session.status }, notesState: detail.notes as string, notes: notesOf(detail) };
+      };
+      if (input.write && input.markdown) throw new PreppedError('Give markdown or write, not both.');
+      if (input.markdown) { await client.request('POST', `/api/sessions/${input.meeting}/notes`, { json: { markdown: input.markdown } }); return read(); }
+      const now = await read();
+      if (!input.write || now.notesState !== 'ready') return now;
+      await client.request('POST', `/api/sessions/${input.meeting}/notes`, { json: {} });
+      return { ...await read(), notesState: 'writing' };
+    },
+  }),
+  operation({
+    name: 'meetings_recordings', title: 'List or save a meeting\'s recordings', effect: 'read', positional: 'meeting',
+    description: 'The recordings of a meeting held in the desktop app with Settings › Meeting records on: one WAV file (16 kHz mono) for each source (microphone: the person; system: the other side of the call) of each time it listened. save copies one to this computer (its name, or "all"), into output (a folder, the current one by default).',
+    input: { meeting: uuid('meeting'), save: z.string().min(1).max(80).optional().describe('A recording\'s name from the list, or "all"'), output: z.string().optional().describe('The folder to save into (default: the current folder)') },
+    async run(context, input) {
+      const client = await context.client();
+      const { recordings } = await client.request('GET', `/api/sessions/${input.meeting}/recordings`) as { recordings: { name: string; source: string; startedAt: string; seconds: number }[] };
+      const listed = recordings.map(item => ({ name: item.name, source: item.source, who: item.source === 'microphone' ? 'the person (microphone)' : 'the other side (system audio)', startedAt: item.startedAt, seconds: item.seconds }));
+      if (!input.save) return { recordings: listed, ...(listed.length ? {} : { note: 'This meeting has no recordings here: they are kept by the desktop app that held it, when its Settings › Meeting records is on.' }) };
+      const chosen = input.save === 'all' ? recordings : recordings.filter(item => item.name === input.save);
+      if (!chosen.length) throw new PreppedError(`No recording named ${input.save}. The recordings are: ${recordings.map(item => item.name).join(', ') || 'none'}.`, 404, 'NOT_FOUND');
+      const saved = [];
+      for (const item of chosen) {
+        const file = await client.download(`/api/sessions/${input.meeting}/recordings/${item.name}`);
+        saved.push(await filesOf(context).save(item.name, file.data, 'audio/wav', input.output));
+      }
+      return { recordings: listed, saved };
+    },
+  }),
+  operation({
+    name: 'meetings_import', title: 'Bring in meetings held elsewhere', effect: 'write',
+    description: `Brings meetings held outside Prepped into it as ended meetings, each with its transcript and notes: from another notes app (Otter, Fireflies, Granola, Fathom), a Zoom or Teams transcript, or captions. Each meeting's transcript is a file (${IMPORT_TYPES.join(', ')}), its text as the app exports it ("[00:01:02] Dana: words", "Dana (00:01:02): words", "Dana: words", or a "Dana  0:05" line with the words under it), or lines. The person's own lines are those marked me or spoken by their name. The other app's notes go in notes; or writeNotes has Prepped write them from the transcript (free). Afterwards the meeting is searched (meetings_search), read (meetings_record) and, in a session group, part of the group's shared memory like a meeting held in Prepped. The same meeting (title and start) is brought in once. Up to ${IMPORT_BATCH} meetings a call.`,
+    input: { meetings: z.array(z.object({
+      title: z.string().min(1).max(120),
+      start: start.describe('When it started: local time as 2026-11-06T14:00 in timeZone, or an ISO time with its offset'),
+      end: z.string().optional().describe('When it ended, written as start is (from the transcript\'s last line when left out)'),
+      timeZone: timeZone.optional(),
+      type: type.optional().describe('Its meeting type (default meeting)'),
+      participants: participants.optional(), purpose: purpose.optional(), group: uuid('group').optional().describe('Put it in this session group'),
+      language: language.optional().describe('The language Prepped answers and writes in for it; auto by default'),
+      file: z.string().min(1).optional().describe(`The transcript file: ${IMPORT_TYPES.join(', ')}`),
+      transcript: z.string().min(1).max(3_000_000).optional().describe('The transcript as text, in one of the shapes above'),
+      lines: z.array(z.object({ speaker: z.string().max(120).optional(), me: z.boolean().optional().describe('The person\'s own line'), startSeconds: z.number().min(0).max(86_400).optional().describe('Seconds from the start of the meeting'), text: z.string().min(1).max(6000) }).strict()).max(20_000).optional().describe('The transcript as lines'),
+      notes: z.string().min(1).max(40_000).optional().describe('The other app\'s notes or summary (Markdown)'),
+      writeNotes: z.boolean().optional().describe('Have Prepped write the notes from the transcript (free), instead of giving them'),
+    }).strict()).min(1).max(IMPORT_BATCH) },
+    async run(context, input) {
+      const client = await context.client();
+      const results = [];
+      for (const [index, meeting] of input.meetings.entries()) {
+        try {
+          if ([meeting.file, meeting.transcript, meeting.lines].filter(item => item !== undefined).length > 1) throw new PreppedError('Give one of file, transcript and lines.');
+          let transcript = meeting.transcript, format: string | undefined;
+          if (meeting.file) {
+            const read = await filesOf(context).read(meeting.file, IMPORT_BYTES, where => `${where}: a transcript file can be up to ${IMPORT_BYTES / 1024 / 1024} MiB.`);
+            const extension = path.extname(read.name).toLowerCase();
+            if (!IMPORT_TYPES.includes(extension)) throw new PreppedError(`${read.shown}: a transcript file is ${IMPORT_TYPES.join(', ')}.`);
+            transcript = read.data.toString('utf8');
+            format = extension === '.vtt' ? 'vtt' : extension === '.srt' ? 'srt' : 'text';
+          }
+          const zone = zoneOf(context, meeting.timeZone);
+          const { session, alreadyImported, lines, notes, notesError } = await client.request('POST', '/api/sessions/import', { json: {
+            title: meeting.title, startedAt: instant(meeting.start, zone), ...(meeting.end ? { endedAt: instant(meeting.end, zone) } : {}),
+            ...(meeting.type ? { type: meeting.type } : {}), ...(meeting.participants ? { participants: meeting.participants } : {}), ...(meeting.purpose ? { purpose: meeting.purpose } : {}),
+            ...(meeting.group ? { groupId: meeting.group } : {}), ...(meeting.language ? { language: meeting.language } : {}),
+            ...(transcript !== undefined ? { transcript, ...(format ? { format } : {}) } : {}),
+            ...(meeting.lines ? { lines: meeting.lines.map(({ startSeconds, ...line }) => ({ ...line, ...(startSeconds !== undefined ? { startMs: Math.round(startSeconds * 1000) } : {}) })) } : {}),
+            ...(meeting.notes ? { notes: meeting.notes } : {}), ...(meeting.writeNotes ? { writeNotes: true } : {}),
+          } });
+          results.push({ index, id: session.id, title: session.title, start: session.startedAt, alreadyImported, lines, notes, ...(notesError ? { notesError } : {}) });
+        } catch (error) {
+          results.push({ index, title: meeting.title, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      return { meetings: results, imported: results.filter(item => 'id' in item && !item.alreadyImported).length };
+    },
+  }),
+  operation({
+    name: 'meetings_transcribe', title: 'Bring in a recorded meeting', effect: 'write',
+    description: `Brings a recording on this computer (a call recorded elsewhere, a voice memo, a video: ${RECORDING_TYPES.join(', ')}, up to four hours) into Prepped as an ended meeting: the Prepped desktop app here transcribes it on this computer for free and tells the people in it apart by voice; the person names them on the meeting's page. It takes about a tenth to a third of the recording's length. The result says where it is (state reading, transcribing with seconds of total, done with the meeting, failed with the error, cancelled); give job to read it again, and cancel true to stop it. Without start, the meeting started the recording's length before the file was last saved. A transcript file goes in with meetings_import instead.`,
+    input: { file: z.string().min(1).optional().describe(`The recording: ${RECORDING_TYPES.join(', ')}`), job: uuid('recording import').optional().describe('A recording import already started, to read or cancel'),
+      cancel: z.boolean().optional().describe('Stop the recording import given in job'), title: z.string().min(1).max(120).optional().describe('The meeting\'s title (the file\'s name by default)'),
+      start: start.optional().describe('When it started: local time as 2026-11-06T14:00 in timeZone, or an ISO time with its offset'), timeZone: timeZone.optional(),
+      type: type.optional().describe('Its meeting type (default meeting)'), participants: participants.optional(), purpose: purpose.optional(), group: uuid('group').optional().describe('Put it in this session group'),
+      language: language.optional().describe('The language spoken in it, which chooses the recognizer (auto: this computer\'s choice)'),
+      writeNotes: z.boolean().optional().describe('Have Prepped write its notes once transcribed (free)'),
+      wait: z.number().int().min(0).max(600).optional().describe('Seconds to wait for it to finish before answering (default 45)') },
+    async run(context, input) {
+      const client = await context.client();
+      if (Boolean(input.file) === Boolean(input.job)) throw new PreppedError('Give file to bring a recording in, or job to read or cancel one.');
+      if (input.cancel && !input.job) throw new PreppedError('cancel needs the job to stop.');
+      let job;
+      if (input.job) job = (await client.request(input.cancel ? 'DELETE' : 'GET', `/api/recording-imports/${input.job}`)).job;
+      else {
+        const file = path.resolve(context.cwd, input.file!);
+        if (!RECORDING_TYPES.includes(path.extname(file).toLowerCase())) throw new PreppedError(`${file}: a recording is ${RECORDING_TYPES.join(', ')}.`);
+        job = (await client.request('POST', '/api/recording-imports', { json: { file, ...(input.title ? { title: input.title } : {}),
+          ...(input.start ? { startedAt: instant(input.start, zoneOf(context, input.timeZone)) } : {}), ...(input.type ? { type: input.type } : {}),
+          ...(input.participants ? { participants: input.participants } : {}), ...(input.purpose ? { purpose: input.purpose } : {}), ...(input.group ? { groupId: input.group } : {}),
+          ...(input.language ? { language: input.language } : {}), ...(input.writeNotes ? { writeNotes: true } : {}) } })).job;
+      }
+      // It is read every two seconds until it ends or the wait is over.
+      const until = Date.now() + (input.wait ?? 45) * 1000;
+      while (['reading', 'transcribing'].includes(job.state) && !input.cancel && Date.now() < until) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        job = (await client.request('GET', `/api/recording-imports/${job.id}`)).job;
+      }
+      return { job: { id: job.id, state: job.state, file: job.file, seconds: job.seconds, total: job.total, voices: job.voices, error: job.error,
+        meeting: job.meeting ? { id: job.meeting.id, title: job.meeting.title, start: job.meeting.startedAt } : null } };
     },
   }),
   operation({
@@ -560,9 +830,21 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'meetings_delete', title: 'Delete a meeting', effect: 'delete', positional: 'meeting',
-    description: 'Deletes a meeting with its transcript, answers, preparation and material. This cannot be undone; confirm with the person first.',
+    description: 'Moves a meeting, with its transcript, answers, preparation and material, to the Trash, where trash_restore puts it back for 30 days; then it is deleted for good. Confirm with the person first.',
     input: { meeting: uuid('meeting') },
     async run(context, input) { return (await context.client()).request('DELETE', `/api/sessions/${input.meeting}`); },
+  }),
+  operation({
+    name: 'trash_list', title: 'Show the Trash', effect: 'read',
+    description: 'What the person deleted in the last 30 days and can still put back: meetings, documents of meetings and groups, resumes and groups, newest first, each with its id (for trash_restore), what it is, its title, where it was (a document\'s meeting or group), when it was deleted and when it goes for good.',
+    input: {},
+    async run(context) { return (await context.client()).request('GET', '/api/trash'); },
+  }),
+  operation({
+    name: 'trash_restore', title: 'Put back from the Trash', effect: 'write', positional: 'item',
+    description: 'Puts something back from the Trash (its id from trash_list) as it was when deleted: a meeting with all of it, a document into its meeting or group, a resume, a group with its meetings back in it.',
+    input: { item: uuid('Trash item') },
+    async run(context, input) { return (await context.client()).request('POST', `/api/trash/${input.item}/restore`); },
   }),
 
   // Session groups and repeating meetings
@@ -581,11 +863,11 @@ export const OPERATIONS: Operation[] = [
   operation({
     name: 'groups_get', title: 'Show a session group', effect: 'read', positional: 'group',
     description: 'A group in full, with everything groups_create and groups_update set under the names they take: its name, type and setup, its repeat rule and the start times of its next meetings, its shared memory (on or off, and what it holds: decisions, action items, progress, facts and terms from earlier meetings), its documents (material_get reads one) and projects, its meetings, and its next meeting in full (nextMeeting: the earliest planned meeting whose time is not over, where purpose, participants and instructions carry on; prepare that meeting for the coming date rather than creating another). An interview group also has its job target: the stage, the posting, its rounds and the next one, the job\'s requirements with the evidence quoted from the person\'s resume, projects and answers (strong, weak or none, and what to prepare for a gap), the person\'s stories, and what earlier rounds showed.',
-    input: { group: uuid('group') },
+    input: { group: uuid('group'), from:z.iso.datetime({offset:true}).optional().describe('The first instant to include in the three upcoming occurrences. Use a future date to look beyond the next three meetings.') },
     async run(context, input) {
       const client = await context.client();
       const detail = await client.request('GET', `/api/groups/${input.group}`);
-      const schedule = await client.request('GET', `/api/groups/${input.group}/schedule`);
+      const schedule = await client.request('GET', `/api/groups/${input.group}/schedule${input.from?'?from='+encodeURIComponent(input.from):''}`);
       const memory = await client.request('GET', `/api/groups/${input.group}/memory`);
       const { projects } = await client.request('GET', `/api/groups/${input.group}/projects`);
       const planned = nextOfGroup(detail.sessions as any[], detail.group.recurrence, context.now());
@@ -657,8 +939,18 @@ export const OPERATIONS: Operation[] = [
     },
   }),
   operation({
+    name: 'occurrences_update', title: 'Set the type of one recurring meeting', effect: 'write', positional: 'group',
+    description: 'Sets the type of one future recurring meeting, including one that has not been created yet. From groups_get schedule.occurrences, pass key for an imported calendar occurrence or start for a Prepped repeat rule. Set type to null to use the group default again.',
+    input: { group: uuid('group'), start: z.iso.datetime({ offset: true }).optional().describe('Start from a Prepped repeat rule.'),
+      key:z.string().regex(/^[a-f0-9]{40}$/).optional().describe('Stable key from an imported calendar occurrence.'), type: type.nullable() },
+    async run(context, input) {
+      if (Boolean(input.key)===Boolean(input.start)) throw new Error('Choose one occurrence by its calendar key or repeat schedule time.');
+      return (await context.client()).request('PUT', `/api/groups/${input.group}/schedule/occurrence`, { json: { start: input.start, key:input.key, type: input.type } });
+    },
+  }),
+  operation({
     name: 'groups_delete', title: 'Delete a session group', effect: 'delete', positional: 'group',
-    description: 'Deletes a group and its shared material and stops its repeat rule. Its meetings stay, outside any group. Confirm with the person first.',
+    description: 'Moves a group, with its shared material and repeat rule, to the Trash for 30 days (trash_restore puts it back, its meetings in it again). Its meetings stay, outside any group meanwhile. Confirm with the person first.',
     input: { group: uuid('group') },
     async run(context, input) { return (await context.client()).request('DELETE', `/api/groups/${input.group}`); },
   }),
@@ -691,7 +983,7 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'material_remove', title: 'Remove material', effect: 'delete',
-    description: 'Removes one document from a meeting\'s or a group\'s material.',
+    description: 'Removes one document from a meeting\'s or a group\'s material, into the Trash for 30 days (trash_restore puts it back).',
     input: { meeting: uuid('meeting').optional(), group: uuid('group').optional(), document: uuid('document') },
     async run(context, input) { return (await context.client()).request('DELETE', `${ownerOf(input)}/documents/${input.document}`); },
   }),
@@ -820,12 +1112,10 @@ export const OPERATIONS: Operation[] = [
     input: { meeting: uuid('meeting'), file: z.string().min(1).describe('Path of the .pptx or .pdf'),
       follow: z.enum(['on', 'off']).optional().describe('Whether the desktop app reads which slide is on screen during the talk (default on)') },
     async run(context, input) {
-      const full = path.resolve(context.cwd, input.file);
-      if (!DECK_TYPES.includes(path.extname(full).toLowerCase())) throw new PreppedError(`${full}: the slides go in as a PowerPoint file (.pptx) or a PDF. Export the deck as one of them.`);
-      const bytes = await readFile(full);
-      if (bytes.length > DECK_BYTES) throw new PreppedError(`${full} is ${(bytes.length / 1048576).toFixed(1)} MB; the slides may be up to 80 MB. Export them without videos, or as a PDF.`);
+      const deck = await filesOf(context).read(input.file, DECK_BYTES, (where, bytes) => `${where} is ${bytes === null ? 'over 80 MB' : `${(bytes / 1048576).toFixed(1)} MB`}; the slides may be up to 80 MB. Export them without videos, or as a PDF.`);
+      if (!DECK_TYPES.includes(path.extname(deck.name).toLowerCase())) throw new PreppedError(`${deck.shown}: the slides go in as a PowerPoint file (.pptx) or a PDF. Export the deck as one of them.`);
       const form = new FormData();
-      form.append('file', new Blob([bytes]), path.basename(full));
+      form.append('file', new Blob([deck.data]), deck.name);
       if (input.follow !== undefined) form.append('follow', String(input.follow === 'on'));
       const client = await context.client();
       return { ...talkOut((await client.request('POST', `/api/sessions/${input.meeting}/talk/slides`, { form })).talk), ...await preparation(client, input.meeting) };
@@ -841,10 +1131,10 @@ export const OPERATIONS: Operation[] = [
       let body: { json: { text: string } } | { form: FormData };
       if (input.text !== undefined) body = { json: { text: input.text } };
       else {
-        const full = path.resolve(context.cwd, input.file!);
-        if (!SCRIPT_TYPES.includes(path.extname(full).toLowerCase())) throw new PreppedError(`${full}: the draft script goes in as TXT, Markdown, DOCX or PDF, or as text.`);
+        const script = await filesOf(context).read(input.file!, SCRIPT_BYTES, where => `${where}: the draft script file can be up to 80 MB.`);
+        if (!SCRIPT_TYPES.includes(path.extname(script.name).toLowerCase())) throw new PreppedError(`${script.shown}: the draft script goes in as TXT, Markdown, DOCX or PDF, or as text.`);
         const form = new FormData();
-        form.append('file', new Blob([await readFile(full)]), path.basename(full));
+        form.append('file', new Blob([script.data]), script.name);
         body = { form };
       }
       return { ...talkOut((await client.request('PUT', `/api/sessions/${input.meeting}/talk/script`, body)).talk), ...await preparation(client, input.meeting) };
@@ -904,9 +1194,9 @@ export const OPERATIONS: Operation[] = [
     description: 'Reads a calendar invitation file (.ics, up to 2 MB) from this computer; its events can then be set up with calendar_setup.',
     input: { file: z.string().min(1).describe('Path of the .ics file') },
     async run(context, input) {
-      const full = path.resolve(context.cwd, input.file);
+      const invitation = await filesOf(context).read(input.file, INVITATION_BYTES, where => `${where}: an invitation file can be up to 2 MB.`);
       const form = new FormData();
-      form.append('file', new Blob([await readFile(full)]), path.basename(full));
+      form.append('file', new Blob([invitation.data]), invitation.name);
       return (await context.client()).request('POST', '/api/calendar/files', { form });
     },
   }),
@@ -930,9 +1220,9 @@ export const OPERATIONS: Operation[] = [
     input: { file: z.string().min(1).describe('Path of the resume file'), title: z.string().min(1).max(160).optional(), read: z.boolean().optional(), model: model.optional().describe('Model for reading (default: Prepped\'s extraction model)') },
     async run(context, input) {
       const client = await context.client();
-      const full = path.resolve(context.cwd, input.file);
+      const file = await filesOf(context).read(input.file, RESUME_BYTES, where => `${where}: a resume file can be up to 8 MB.`);
       const form = new FormData();
-      form.append('file', new Blob([await readFile(full)]), path.basename(full));
+      form.append('file', new Blob([file.data]), file.name);
       if (input.title) form.append('title', input.title);
       const { resume } = await client.request('POST', '/api/resumes', { form });
       if (!input.read) return { resume };
@@ -967,15 +1257,12 @@ export const OPERATIONS: Operation[] = [
     input: { resume: uuid('resume'), format: z.enum(['pdf', 'docx', 'json']), output: z.string().min(1).optional().describe('File or folder to save to (default: the current folder, under the resume\'s title)') },
     async run(context, input) {
       const file = await (await context.client()).download(`/api/resumes/${input.resume}/export`, { format: input.format });
-      const given = input.output ? path.resolve(context.cwd, input.output) : context.cwd;
-      const target = path.extname(given) ? given : path.join(given, file.name ?? `resume.${input.format}`);
-      await writeFile(target, file.data);
-      return { path: target, bytes: file.data.length };
+      return filesOf(context).save(file.name ?? `resume.${input.format}`, file.data, file.type, input.output);
     },
   }),
   operation({
     name: 'resumes_delete', title: 'Delete a resume', effect: 'delete', positional: 'resume',
-    description: 'Deletes a resume with its revisions and original file. Confirm with the person first.',
+    description: 'Moves a resume, with its revisions and original file, to the Trash for 30 days (trash_restore puts it back). Confirm with the person first.',
     input: { resume: uuid('resume') },
     async run(context, input) { return (await context.client()).request('DELETE', `/api/resumes/${input.resume}`); },
   }),
@@ -1111,6 +1398,24 @@ export const OPERATIONS: Operation[] = [
     description: 'Deletes a practice run with its answers and feedback. Confirm with the person first.',
     input: { run: uuid('practice run') },
     async run(context, input) { return (await context.client()).request('DELETE', `/api/practice/${input.run}`); },
+  }),
+
+  // The interview profile
+  operation({
+    name: 'profile_get', title: 'Show the interview profile', effect: 'read',
+    description: 'The person\'s interview profile from all their rated interview answers (real interviews, mock interviews, practice): answer skills estimated 1–5 with their uncertainty and trend, how each question type and competency goes, recurring issues and strengths, and the advice: strengths and improvements, each citing the answers it rests on (evidence) and the professional sources it follows, what to say differently, a rewritten answer and questions to practise. Also whether one is being written, how many rated answers are new since, and the earlier profiles. With version, one earlier profile.',
+    input: { version: uuid('profile').optional().describe('An earlier profile\'s id from history') },
+    async run(context, input) { return (await context.client()).request('GET', input.version ? `/api/interview-profile/${input.version}` : '/api/interview-profile'); },
+  }),
+  operation({
+    name: 'profile_refresh', title: 'Write the interview profile again', effect: 'paid',
+    description: 'Writes the person\'s interview profile from their rated answers now (spends credits; ask the person first, with estimate true to show what it may cost). It needs at least four rated answers. It runs in the background: read it with profile_get until its state is done.',
+    input: { model, estimate: z.boolean().optional().describe('Only say what it may cost at most'), language: z.string().max(20).optional().describe('Interface language of the profile (default the account\'s)') },
+    async run(context, input) {
+      const client = await context.client();
+      if (input.estimate) return client.request('POST', '/api/interview-profile/estimate', { json: { model: input.model } });
+      return client.request('POST', '/api/interview-profile', { json: { model: input.model, ...(input.language ? { locale: input.language } : {}) } });
+    },
   }),
 ];
 

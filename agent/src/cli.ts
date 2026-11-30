@@ -6,7 +6,7 @@ import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { camelCase, kebabCase } from 'change-case';
 import { z } from 'zod';
 import { version } from '../package.json';
-import { Client, PreppedError } from './client.js';
+import { Client, PreppedError, failure } from './client.js';
 import { configPath, desktopDataDirs, desktopUrl, forget, resolveTarget, save, type Target } from './config.js';
 import { OPERATIONS, perform, type Context, type Operation } from './operations.js';
 import { connect, disconnect } from './connect.js';
@@ -16,8 +16,9 @@ import { AGENT_TOKEN_PATTERN } from '../../shared/agent-access.js';
 // login, logout, mcp and skill. Output is JSON on standard output; a failure is JSON on standard error with exit code 1,
 // and connect's progress is plain lines on standard error.
 
-export const SKILL_FILE = fileURLToPath(new URL('../skills/prepped/SKILL.md', import.meta.url));
-export const AGENTS_SNIPPET_FILE = fileURLToPath(new URL('../skills/prepped/agents-md-snippet.md', import.meta.url));
+// The skill's files beside the command, found when the skill command runs: the online service's CommonJS bundle loads
+// this module for `failure` alone and has no import.meta.url.
+const skillFile = (name: string) => fileURLToPath(new URL(`../skills/prepped/${name}`, import.meta.url));
 
 export type Output = { out: (text: string) => void; err: (text: string) => void };
 
@@ -27,13 +28,6 @@ export function cliContext(userAgent: string): Context {
     client: async () => { const client = new Client(await resolveTarget()); client.userAgent = userAgent; return client; },
     cwd: process.cwd(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, now: () => new Date(),
   };
-}
-
-/** What a failure says, for standard error and for an MCP tool's error. */
-export function failure(error: unknown) {
-  if (error instanceof z.ZodError) return { error: z.prettifyError(error), code: 'INVALID_INPUT', status: null };
-  if (error instanceof PreppedError) return { error: error.message, code: error.code, status: error.status };
-  return { error: (error as Error).message ?? String(error), code: null, status: null };
 }
 
 // An input field, under its wrappers (optional, nullable): its kind decides how the command line reads it.
@@ -159,12 +153,12 @@ async function login(args: string[], userAgent: string) {
 async function skill(args: string[], output: Output) {
   const { values, positionals } = parseArgs({ args, options: { dir: { type: 'string' } }, allowPositionals: true, strict: true });
   const action = positionals[0];
-  if (action === 'print') { output.out(await readFile(SKILL_FILE, 'utf8')); return null; }
-  if (action === 'agents-md') { output.out(await readFile(AGENTS_SNIPPET_FILE, 'utf8')); return null; }
+  if (action === 'print') { output.out(await readFile(skillFile('SKILL.md'), 'utf8')); return null; }
+  if (action === 'agents-md') { output.out(await readFile(skillFile('agents-md-snippet.md'), 'utf8')); return null; }
   if (action !== 'install') throw new PreppedError('Use prepped skill install [--dir <folder>], prepped skill print or prepped skill agents-md.');
   const dir = values.dir ? path.resolve(values.dir) : path.join(os.homedir(), '.claude', 'skills', 'prepped');
   await mkdir(dir, { recursive: true });
-  await copyFile(SKILL_FILE, path.join(dir, 'SKILL.md'));
+  await copyFile(skillFile('SKILL.md'), path.join(dir, 'SKILL.md'));
   return { installed: path.join(dir, 'SKILL.md') };
 }
 

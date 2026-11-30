@@ -3,7 +3,7 @@
 // guessed from the target role (fieldFromRole) until the person picks one.
 
 export const INTERVIEW_FIELDS = [
-  'software', 'data', 'design', 'product', 'marketing', 'sales', 'customer', 'consulting', 'finance', 'operations', 'people',
+  'software', 'machine-learning', 'data', 'quant', 'design', 'product', 'marketing', 'sales', 'customer', 'consulting', 'finance', 'operations', 'people',
   'healthcare', 'education', 'legal', 'research', 'writing', 'other',
 ] as const;
 export type InterviewField = typeof INTERVIEW_FIELDS[number];
@@ -11,6 +11,7 @@ export type InterviewField = typeof INTERVIEW_FIELDS[number];
 export const INTERVIEW_ROUNDS = [
   'screening', 'hiring-manager', 'technical', 'coding', 'system-design', 'behavioral', 'case', 'panel', 'final', 'other',
   'portfolio-review', 'design-challenge', 'critique', 'product-sense', 'metrics', 'estimation', 'role-play', 'presentation', 'scenario', 'work-sample',
+  'online-assessment', 'probability',
 ] as const;
 export type InterviewRound = typeof INTERVIEW_ROUNDS[number];
 
@@ -18,8 +19,10 @@ export type InterviewRound = typeof INTERVIEW_ROUNDS[number];
 export const COMMON_ROUNDS: InterviewRound[] = ['screening', 'hiring-manager', 'behavioral', 'panel', 'final', 'other'];
 /** The rounds particular to each field's interviews, in the order they usually come. */
 export const FIELD_ROUNDS: Record<InterviewField, InterviewRound[]> = {
-  software: ['technical', 'coding', 'system-design'],
-  data: ['technical', 'coding', 'case', 'metrics'],
+  software: ['technical', 'coding', 'online-assessment', 'system-design'],
+  'machine-learning': ['technical', 'coding', 'online-assessment', 'system-design'],
+  data: ['technical', 'coding', 'online-assessment', 'case', 'metrics'],
+  quant: ['probability', 'technical', 'coding', 'online-assessment', 'estimation'],
   design: ['portfolio-review', 'design-challenge', 'critique'],
   product: ['product-sense', 'metrics', 'estimation', 'case'],
   marketing: ['case', 'portfolio-review', 'metrics', 'presentation'],
@@ -54,7 +57,9 @@ export const PORTFOLIO_FIELDS: InterviewField[] = ['design', 'marketing', 'writi
 const FIELD_WORDS: [InterviewField, RegExp][] = [
   ['design', /\b(?:designer|design (?:lead|manager|director)|ux|ui\/ux|ui designer|user experience|interaction design|visual design|brand design|graphic design|art director|industrial design|motion design)\b|设计师|交互设计|视觉设计|体验设计|デザイナー|디자이너|diseñador|diseñadora/i],
   ['product', /\b(?:product manager|product owner|product lead|group product manager|head of product|(?:senior|associate|technical|group) pm)\b|产品经理|产品负责人|プロダクトマネージャー|プロダクトオーナー|프로덕트 매니저|기획자|gerente de producto/i],
-  ['data', /\b(?:data (?:scientist|analyst|engineer)|analytics|business intelligence|bi analyst|machine learning|ml engineer|statistician)\b|数据分析|数据科学|数据工程|算法工程师|データサイエンティスト|データアナリスト|데이터 (?:분석|사이언티스트|엔지니어)|científic[oa] de datos|analista de datos/i],
+  ['quant', /\b(?:quant(?:itative)? (?:trader|researcher|analyst|developer|dev)|quant|trader|trading|market maker|market making)\b|量化|交易员|クオンツ|トレーダー|퀀트|트레이더|trader cuantitativo|analista cuantitativo/i],
+  ['machine-learning', /\b(?:machine learning|ml engineer|ml scientist|mle|ai engineer|applied scientist|deep learning|llm engineer|nlp engineer|computer vision engineer|research engineer)\b|机器学习|算法工程师|大模型|深度学习|機械学習エンジニア|머신러닝|ingenier[oa] de (?:aprendizaje automático|machine learning)/i],
+  ['data', /\b(?:data (?:scientist|analyst|engineer)|analytics|business intelligence|bi analyst|statistician)\b|数据分析|数据科学|数据工程|データサイエンティスト|データアナリスト|데이터 (?:분석|사이언티스트|엔지니어)|científic[oa] de datos|analista de datos/i],
   ['research', /\b(?:researcher|research scientist|postdoc(?:toral)?|professor|faculty|phd)\b|研究员|博士后|教授|研究者|研究員|연구원|교수|investigador|investigadora|catedrátic/i],
   ['legal', /\b(?:lawyer|attorney|counsel|paralegal|legal|solicitor|barrister)\b|律师|法务|弁護士|法務|변호사|법무|abogad[oa]|asesor jurídico/i],
   ['healthcare', /\b(?:nurse|physician|doctor|resident|clinical|pharmacist|therapist|dentist|surgeon)\b|护士|医生|医师|药剂师|看護師|医師|薬剤師|간호사|의사|약사|enfermer[oa]|médic[oa]|farmacéutic/i],

@@ -12,9 +12,10 @@
     "@types/node": "^22.19.0",
     "change-case": "5.4.4",
     "content-disposition": "2.0.1",
+    "docx": "^9.10.0",
     "esbuild": "^0.25.12",
     "typescript": "^5.9.3",
     "zod": "^4.1.13"
   },
-  "version": "0.38.0"
+  "version": "0.40.0"
 }

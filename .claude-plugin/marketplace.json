@@ -1,0 +1,16 @@
+{
+  "name": "prepped",
+  "owner": {
+    "name": "Shawn ZZ"
+  },
+  "description": "Prepped for Claude Code",
+  "plugins": [
+    {
+      "name": "prepped",
+      "source": ".",
+      "version": "0.40.0",
+      "description": "Set up interviews, meetings and talks in Prepped: meetings, weekly series, material, resumes and practice.",
+      "category": "productivity"
+    }
+  ]
+}

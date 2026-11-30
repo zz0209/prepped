@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.zz0209/prepped",
+  "title": "Prepped",
+  "description": "Set up interviews, meetings, talks, resumes and practice in a Prepped account.",
+  "websiteUrl": "https://ai-overlay-alpha.fly.dev/docs/coding-agents/",
+  "repository": {
+    "url": "https://github.com/zz0209/prepped",
+    "source": "github"
+  },
+  "version": "0.40.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "prepped",
+      "version": "0.40.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://ai-overlay-alpha.fly.dev/mcp"
+    }
+  ]
+}

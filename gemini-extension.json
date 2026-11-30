@@ -1,0 +1,16 @@
+{
+  "name": "prepped",
+  "version": "0.40.0",
+  "description": "Set up interviews, meetings and talks in Prepped: meetings, weekly series, material, resumes and practice.",
+  "mcpServers": {
+    "prepped": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "prepped@latest",
+        "mcp"
+      ]
+    }
+  },
+  "contextFileName": "skills/prepped/SKILL.md"
+}

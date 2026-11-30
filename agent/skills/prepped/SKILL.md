@@ -1,6 +1,6 @@
 ---
 name: prepped
-description: Set up and read the person's Prepped account (interview, meeting and presentation preparation) - create meetings and weekly or monthly repeating meetings, attach material from local files, add project folders, import resumes, prepare answers, read meeting records, work with the question bank and interview practice. Use when the person mentions Prepped, or asks to set up, schedule or prepare a meeting, interview, group meeting or presentation in it.
+description: Set up and read the person's Prepped account (interview, meeting and presentation preparation) - create meetings and weekly or monthly repeating meetings, attach material from local files, add project folders, import resumes, prepare answers, read and search meeting records and notes, bring in meetings from other notes apps, work with the question bank and interview practice. Use when the person mentions Prepped, or asks to set up, schedule or prepare a meeting, interview, group meeting or presentation in it.
 ---
 
 # Prepped
@@ -16,8 +16,8 @@ Prepped prepares people for interviews, meetings, presentations and media interv
 
 ## Turning a request into Prepped
 
-- Pick the meeting type: `interview` (a job interview of theirs, a recruiter call, a mock interview), `meeting` (team, lab or project meeting, 1:1, client or sales call), `presentation` (a talk, defense, demo or pitch they give), `media` (press or podcast), `research` (they interview users), `general`.
-- Fill the setup fields from what the person said and from their files: for a meeting `agenda`, `goals`, `decisions`, `myRole` (host, presenter, participant, observer); for an interview `company`, `role`, `field`, `round`, `interviewers`, `jobDescription`; for a presentation `title`, `audience`, `abstract`, `durationMinutes`; for media `outlet`, `hostOrGuests`, `topic`, `keyMessages`, `offLimitTopics`. What the meeting is for goes in `purpose`, who attends in `participants`, and requirements no field covers in `instructions`.
+- Pick the meeting type: `interview` (a job interview of theirs, a recruiter call, a mock interview), `meeting` (team, lab or project meeting, 1:1, client or sales call), `presentation` (a talk, defense, demo or pitch they give), `media` (press or podcast), `research` (they interview users), `lecture` (a lecture, class or seminar they only listen to: Prepped transcribes, translates, and explains or suggests questions for the speaker when they ask), `pocket` (pocket hints: a dinner, a trade fair or a call where they cannot look things up; when the other person brings up a field, a company or a trend, a card shows its key point and one sentence to say; `about` is what the person does), `general`. Any other type shows the same cards beside its answers with `setup.pocketHints: true`.
+- Fill the setup fields from what the person said and from their files: for a meeting `agenda`, `goals`, `decisions`, `myRole` (host, presenter, participant, observer); for an interview `company`, `role`, `field`, `round`, `interviewers`, `jobDescription`; for a presentation `title`, `audience`, `abstract`, `durationMinutes`; for media `outlet`, `hostOrGuests`, `topic`, `keyMessages`, `offLimitTopics`; for a lecture `title`, `speaker`, `topic` (and `translateInto` when they want it translated). What the meeting is for goes in `purpose`, who attends in `participants`, and requirements no field covers in `instructions`.
 - Do not invent facts about the person. Leave a field empty when you do not know it.
 
 ## Choosing each option
@@ -95,7 +95,8 @@ prepped groups create --name "Lab meeting" --type meeting \
 - `--time` is local time in `--time-zone` (default: this computer's, from `whoami`). Without `--first-date`, the first meeting is the next chosen day whose time has not passed. Monthly series need `--first-date` (they fall on that weekday of the month).
 - The answer shows the group, its next meeting times (`schedule.next`) and the first meeting. Tell the person the date and time of the first meeting.
 - Change later with `prepped groups update <group> …` (`--repeat none` stops the series).
-- To prepare this week's meeting of a series, take `prepped groups get <group>` `nextMeeting` and change it with `prepped meetings update <meeting> …` (type, purpose, instructions, material). Do not create another meeting for that day: `meetings create` refuses it and names the meeting to change. A meeting of the series that was not held moves on to the next time by itself, with what was set up for it. A meeting made apart joins the series with `meetings update <meeting> --group <group>`.
+- For a single date's type, read `groups_get` → `schedule.occurrences`. Call `occurrences_update` with the group, the occurrence's `start` (Prepped rule) or `key` (imported calendar), and its new `type`. Send JSON `null` as the type to inherit the group default again. Use `groups_update` to change the default for the series.
+- To change the next meeting's purpose, instructions or material, take its ID from `prepped groups get <group>` → `nextMeeting` and use `prepped meetings update <meeting> …`. A meeting made separately can join the group with `meetings update <meeting> --group <group>`.
 
 ## One meeting
 
@@ -135,7 +136,17 @@ prepped talk get <id>                                                       # se
 - `prepped meetings computers <meeting>` shows each computer's online, open, listening and answering roles. At the person's request, use `--action update --computer <id> --open`, then `--listening` or `--answering` in a separate update. Several desktops can listen. One writes the answers. To stop listening, pass `--input '{"action":"update","computer":"<id>","listening":false}'`.
 - `prepped settings get` shows this desktop's folder sharing and overlay appearance and the account's quick actions. For example, `prepped settings update --overlay '{"layout":"list","preset":"glass","size":"large","opacity":0.85}'`.
 
-- `prepped meetings list --status completed`, `prepped meetings record <meeting>` (transcript, questions, answers and notes; `--format markdown` for one text).
+- `prepped meetings list --status completed`, `prepped meetings record <meeting>` (transcript, questions, answers and notes; `--format markdown` for one text). `meetings list --from now --sort start` lists the meetings still to come, soonest first; `--from 2026-11-02 --to 2026-11-09` a week; `--participant Dana` the meetings with a person.
+
+## After meetings
+
+- `prepped meetings search --query "pricing decision"` finds words across every meeting's record: titles, participants, what was said (with who said it and the minute), notes, questions and answers. Each meeting comes with up to three excerpts, the words in `**bold**`. To answer "what did we decide about pricing?", search its key words, read the meetings that matter with `meetings record`, and answer with each fact's source: the meeting's title, its date and the minute. Time words go in the query as the person said them (`--query "pricing last week"`, `--query "上周 定价"`): the result's `span` says which days were searched.
+- `prepped meetings record <meeting> --format text` gives the transcript as the meeting page exports it, to paste elsewhere; `--format markdown` adds the notes and the questions and answers; `--format docx --output <folder>` saves the Word document.
+- `prepped meetings notes <meeting>` reads a meeting's notes; `--write` has Prepped write them when there are none (free for an ended meeting; a live meeting's are paid). They take a minute or so: read them again afterwards. To rewrite them as the person asks ("shorter", "for the client"), read the record, write them yourself, and give them with `--markdown`.
+- `prepped meetings recordings <meeting>` lists its recordings (kept by the desktop app with Settings › Meeting records on); `--save all --output <folder>` copies them here.
+- Meetings held elsewhere come in with `prepped meetings import --input @meetings.json`: `{"meetings":[{"title":"Weekly sync","start":"2026-11-03T10:00","file":"C:/Users/me/Downloads/sync.vtt","participants":["Dana"],"writeNotes":true}]}`. The transcript is a file (`.vtt`, `.srt`, `.txt`, `.md`), its text, or `lines` (`speaker`, `me`, `startSeconds`, `text`); the other app's own summary goes in `notes`. The same meeting (title and start) comes in once.
+- Names and terms speech recognition should spell right in every meeting: `prepped settings get` shows `customWords`; `prepped settings update --custom-words "Kubernetes" --custom-words "Dana Whitfield"` replaces the list, so give it whole.
+- Pocket hints in general (fewer or more cards, their language, topics never to show): `prepped settings update --input '{"pocketHints":{"frequency":"fewer","skip":"football, crypto"}}'`; only the fields given change, and `skip` replaces its list, so read it with `settings get` and give it whole.
 - Resumes: `prepped resumes list`, `resumes import <file>`, `resumes export <id> --format pdf`.
 - Question bank and practice: `prepped questions search --query "…"`, `questions answer <id> --frame star --parts '{"situation":"…"}'`, `practice create --questions <id> --model <model>`.
 

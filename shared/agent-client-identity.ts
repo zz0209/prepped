@@ -3,6 +3,9 @@ type IdentityFields = { name: string; programs: readonly string[]; commandLine?:
 const definitions = {
   'claude-code': {name: 'Claude Code', programs: ['claude'], env: ['CLAUDECODE']},
   'claude-desktop': {name: 'Claude Desktop', programs: ['claude desktop']},
+  // Claude on the web, in its desktop and phone apps, as a custom connector of Prepped's online MCP server.
+  claude: {name: 'Claude', programs: []},
+  chatgpt: {name: 'ChatGPT', programs: []},
   codex: {name: 'Codex', programs: ['codex', 'chatgpt']},
   cursor: {name: 'Cursor', programs: ['cursor']},
   antigravity: {name: 'Antigravity', programs: ['antigravity']},
@@ -30,7 +33,7 @@ const definitions = {
   comate: {name: 'Baidu Comate', programs: []},
   marscode: {name: 'MarsCode', programs: []},
   opencode: {name: 'OpenCode', programs: ['opencode'], commandLine: /opencode-ai|[\\/]opencode(\.js)?(\s|$)/i},
-  kimi: {name: 'Kimi CLI', programs: ['kimi']},
+  kimi: {name: 'Kimi Code', programs: ['kimi']},
   'qwen-code': {name: 'Qwen Code', programs: ['qwen'], commandLine: /@qwen-code[\\/]qwen-code/i},
   iflow: {name: 'iFlow CLI', programs: ['iflow']},
   amp: {name: 'Amp', programs: ['amp'], commandLine: /@sourcegraph[\\/]amp/i},
@@ -46,6 +49,13 @@ const definitions = {
   'cherry-studio': {name: 'Cherry Studio', programs: ['cherry studio']},
   raycast: {name: 'Raycast', programs: ['raycast']},
   vscode: {name: 'VS Code', programs: ['code', 'code - insiders', 'visual studio code', 'visual studio code - insiders']},
+  // AI apps that reach Prepped's online MCP server only (server/mcp-remote.ts).
+  manus: {name: 'Manus', programs: []},
+  perplexity: {name: 'Perplexity', programs: []},
+  doubao: {name: 'Doubao', programs: []},
+  coze: {name: 'Coze', programs: []},
+  bailian: {name: 'Alibaba Cloud Model Studio', programs: []},
+  'tencent-adp': {name: 'Tencent Cloud ADP', programs: []},
 } satisfies Record<string, IdentityFields>;
 export type AgentClientId = keyof typeof definitions;
 export type AgentIdentity = IdentityFields & { id: AgentClientId };
@@ -55,6 +65,5 @@ export const GENERIC_AGENT_NAME = 'AI agent';
 
 export function identityByName(name: string): AgentIdentity | null {
   const plain = name.trim().toLowerCase();
-  if (plain === 'claude') return AGENT_IDENTITIES.find(client => client.id === 'claude-desktop')!;
   return AGENT_IDENTITIES.find(client => client.name.toLowerCase() === plain || client.id === plain) ?? null;
 }

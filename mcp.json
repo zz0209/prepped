@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "prepped": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "prepped@latest",
+        "mcp"
+      ]
+    }
+  }
+}
