@@ -17,3 +17,5 @@ export type TranslationLanguage = typeof TRANSLATION_LANGUAGES[number];
 // frequencies' pace is), the choices a connected tool turns too (server/switches.ts).
 export const POCKET_FREQUENCIES = ['fewer', 'balanced', 'more'] as const;
 export const POCKET_SKIP_CHARS = 600;
+export const INQUIRY_PROACTIVITIES = ['guided', 'balanced', 'quiet'] as const;
+export type InquiryProactivity = typeof INQUIRY_PROACTIVITIES[number];

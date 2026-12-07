@@ -17,6 +17,8 @@ import { appearanceChange, quickActionsChange } from '../../shared/overlay-input
 import { CUSTOM_WORD_CHARS, CUSTOM_WORDS_MAX } from '../../shared/custom-words.js';
 import { EXPORT_TYPES, exportFileName, fullDate, prepareExport, transcriptDocx, transcriptText } from '../../shared/transcript-export.js';
 import { blockText, transcriptBlocks, type BlockPiece } from '../../shared/transcript-blocks.js';
+import { AGENT_ACCESS_LEVELS } from '../../shared/agent-access.js';
+import { analyzeMeetingRuns, meetingActivityRange, meetingOverlapsSpan, sliceMeetingTurns } from '../../shared/meeting-runs.js';
 
 // Every operation an agent can ask of Prepped, once: its name, what it does, its input and the HTTP requests it makes
 // (docs/API.md). The command line (src/cli.ts) makes each a subcommand and the MCP server (src/mcp.ts) a tool, so the two
@@ -60,6 +62,13 @@ export type Operation = {
   run: (context: Context, input: any) => Promise<unknown>;
 };
 
+/**
+ * Pictures a result carries for the person to see, kept under this key: the MCP server gives them as images after the
+ * result's text (src/mcp.ts), and the result's JSON, which the command line prints, leaves them out.
+ */
+export const IMAGES = Symbol('images');
+export type ResultImage = { mimeType: string; data: string };
+
 function operation<S extends z.ZodRawShape>(spec: Omit<Operation, 'input' | 'run'> & { input: S; run: (context: Context, input: z.infer<z.ZodObject<S>>) => Promise<unknown> }): Operation {
   return { ...spec, input: z.object(spec.input).strict() as unknown as z.ZodObject<z.ZodRawShape>, run: spec.run as Operation['run'] };
 }
@@ -79,6 +88,7 @@ const model = z.string().min(1).max(100).describe('A model id from `whoami` (its
 const language = z.enum(LANGUAGE_CODES).describe('Language code, or auto');
 const answerLanguage = language.describe('The language Prepped answers in. auto (default): the language of each question. A code when the person wants every answer in one language whatever is spoken, such as "answer in Chinese" → zh.');
 // A meeting's own switches (server/app-core.ts PATCH /api/sessions/:id).
+const agentAccessField = z.enum(AGENT_ACCESS_LEVELS).optional().describe('Privacy boundary for connected AI tools: full (default), summary_only (metadata and notes only; raw transcript and documents withheld), or hidden (completely invisible to agents). Agents can tighten this setting when asked, but can never relax it.');
 const meetingSwitches = {
   answers: z.enum(ANSWER_MODES).optional().describe('When Prepped answers during the meeting. judged (default): the turns that need an answer, right for most meetings. manual: only when the person asks for one ("only when I press the button"). every: each turn of the other side, when nearly every turn is a question for the person (a rapid-fire mock interview).'),
   keepRecord: z.boolean().optional().describe('Keep the meeting\'s transcript and answers after the app closes (default true). false when the person says the meeting is confidential or not to keep a record.'),
@@ -86,10 +96,11 @@ const meetingSwitches = {
   speed: z.enum(['standard', 'ultrafast']).optional().describe('How fast the provider serves the meeting\'s answers: standard (default), or ultrafast on supported OpenAI models. Ultrafast uses more credits for each answer and raises an existing meeting limit to at least 150 credits unless limitCredits is given. Choose it only when the person asks for faster answers and accepts the credits it uses. Another model returns to standard.'),
   reasoning: z.enum(['default', ...ANSWER_EFFORTS]).optional().describe('How long the meeting\'s model thinks before each answer. default: the model\'s own, the quickest it answers well at; leave it unless the person asks. none, low, medium or high: more thinking weighs more before answering, and its first words come seconds later and use more credits. Choose medium or high only when the person asks for the model to think before it answers; a model without that level uses the nearest higher one it has.'),
 };
-const switchesOf = (input: { answers?: string; keepRecord?: boolean; limitCredits?: number | null; speed?: string; reasoning?: string }) => ({
+const switchesOf = (input: { answers?: string; keepRecord?: boolean; limitCredits?: number | null; speed?: string; reasoning?: string; agentAccess?: string }) => ({
   ...(input.answers ? { answerMode: input.answers } : {}), ...(input.keepRecord !== undefined ? { saveHistory: input.keepRecord } : {}),
   ...(input.limitCredits !== undefined ? { sessionLimitMicro: input.limitCredits === null ? NO_MEETING_LIMIT_MICRO : costForCredits(input.limitCredits) } : {}), ...(input.speed ? { serviceTier: input.speed } : {}),
   ...(input.reasoning ? { reasoningEffort: input.reasoning === 'default' ? null : input.reasoning } : {}),
+  ...(input.agentAccess ? { agentAccess: input.agentAccess } : {}),
 });
 /** A meeting's change; an earlier Prepped, which has no thinking setting, says so. */
 async function changeMeeting(client: Client, sessionId: string, change: Record<string, unknown>) {
@@ -322,7 +333,8 @@ function ownerOf(input: { meeting?: string; group?: string }): string {
 const meetingOut = ({ mode, scheduledAt, groupId, answerMode, saveHistory, sessionLimitMicro, serviceTier, reasoningEffort, costMicro, costCredits: _credits, sessionLimitCredits: _limitCredits, ...session }: any) => ({
   ...session, type: mode, start: scheduledAt, group: groupId, answers: answerMode, keepRecord: saveHistory,
   limitCredits: hasMeetingLimit(sessionLimitMicro) ? creditsForCost(sessionLimitMicro) : null, speed: serviceTier, reasoning: reasoningEffort ?? 'default', creditsUsed: creditsForCost(costMicro) });
-const meetingBrief = (session: any) => ({ id: session.id, title: session.title, type: session.mode, status: session.status, start: session.scheduledAt, startedAt: session.startedAt ?? null, endedAt: session.endedAt ?? null,
+const meetingBrief = (session: any) => ({ id: session.id, title: session.title, type: session.mode, status: session.status, start: session.scheduledAt, startedAt: session.startedAt ?? null, resumedAt: session.resumedAt ?? null, endedAt: session.endedAt ?? null,
+  lastActivityAt: meetingActivityRange(session).lastActivityAt, agentAccess: session.agentAccess ?? 'full',
   group: session.groupId, purpose: session.purpose, participants: session.participants, model: session.model, ...(session.calendar ? { calendar: session.calendar } : {}), updatedAt: session.updatedAt });
 // A group's repeat rule (server/series.ts) as groups_create and groups_update take it.
 function repeatOut(rule: { frequency: 'weekly' | 'monthly'; interval: number; weekdays: number[]; start: string; minutes: number; timeZone: string } | null) {
@@ -430,7 +442,7 @@ const settingsOut = ({ account, device }: any) => ({
   autoPrepare: account.autoPrepare.on, endAfterSilenceMinutes: account.endAfterSilenceMinutes, answerWait: account.answerWait,
   translation: device?.translation?.on ?? null, translateInto: device?.translation?.into ?? null, translateMe: device?.translation?.translateMe ?? null, recognition: device?.recognition ?? null,
   searchForOtherComputers: device?.searchForOtherComputers ?? null, overlay: device?.overlay ?? null,
-  quickActions: account.quickActions ?? null, translateButton: account.translateButton ?? null, customWords: account.customWords ?? null,
+  quickActions: account.quickActions ?? null, translateButton: account.translateButton ?? null, codingComments: account.codingComments ?? null, customWords: account.customWords ?? null,
   // A service before 0.40.0 sends none.
   pocketHints: account.pocketHints ?? null,
   hideFromScreenShare: device?.hideFromScreenShare ?? null, meetingDetection: device?.meetingDetection ?? null, otherSideInRoom: device?.otherSideInRoom ?? null,
@@ -455,9 +467,9 @@ function mergedSetup(current: { mode: SessionMode; setup: Record<string, unknown
   return nextType === current.mode ? { ...current.setup, ...given, ...style, mode: nextType } : { ...given, mode: nextType };
 }
 /** A new setup without a resume chosen takes the person's most recently changed resume, as a new meeting in the app does
- * (server/groups.ts newestResumeId). */
+ * (server/groups.ts newMeetingResumeId); a presentation's takes none. */
 async function withNewestResume(client: Client, given: Record<string, unknown>) {
-  if ('resumeId' in given) return given;
+  if ('resumeId' in given || given.mode === 'presentation') return given;
   const { resumes } = await client.request('GET', '/api/resumes') as { resumes: { id: string; updatedAt: string }[] };
   const newest = [...resumes].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   return newest ? { ...given, resumeId: newest.id } : given;
@@ -493,7 +505,7 @@ export const OPERATIONS: Operation[] = [
   // The switches people turn most (server/switches.ts): the account's, and in the desktop app this computer's.
   operation({
     name: 'settings_get', title: 'Show the switches', effect: 'read',
-    description: 'Read back the settings that settings_update accepts. Account settings include automatic preparation, silence timeout, answer wait, quickActions by meeting type, translateButton, customWords (the words speech recognition spells right in every meeting) and pocketHints (how often hints come, their language and the topics to skip). Desktop settings include translation, language, recognition, screen-sharing protection, meeting detection, room audio, searchForOtherComputers and overlay appearance (layout, glass, size, colors, opacity and matching preset, null for custom colors). Device values are null on the web. Read meeting-specific switches with meetings_get.',
+    description: 'Read back the settings that settings_update accepts. Account settings include automatic preparation, silence timeout, answer wait, quickActions by meeting type, translateButton, codingComments (whether coding answers include inline section comments for talking through code live), customWords (the words speech recognition spells right in every meeting) and pocketHints (how often hints come, their language and the topics to skip). Desktop settings include translation, language, recognition, screen-sharing protection, meeting detection, room audio, searchForOtherComputers and overlay appearance (layout, glass, size, colors, opacity and matching preset, null for custom colors). Device values are null on the web. Read meeting-specific switches with meetings_get.',
     input: {},
     async run(context) { return settingsOut(await (await context.client()).request('GET', '/api/settings/switches')); },
   }),
@@ -506,6 +518,7 @@ export const OPERATIONS: Operation[] = [
       overlay: appearanceChange.optional().describe('Appearance on this desktop: style (prepped, or the look of a sticky-note app: mac-stickies, windows-sticky-notes, xiaohuangtiao, zhorn-stickies, notezilla; colors and glass apply to the prepped style), layout (answer or list), glass, size, colors, opacity (0.20–1 in steps of 0.05), and color preset. Text must have at least 4.5:1 contrast.'),
       quickActions: quickActionsChange.optional().describe('Account-wide ordered overlay actions by meeting type. Supply 1–8 action IDs, or null to restore that type’s defaults.'),
       translateButton: z.boolean().optional().describe('Show the Translate quick action in meeting types whose action list includes it.'),
+      codingComments: z.boolean().optional().describe('Include short section-by-section inline comments in coding answers to help talk through the approach while writing live. Defaults to true.'),
       endAfterSilenceMinutes: z.number().int().min(1).max(60).nullable().optional().describe('End a meeting after this many minutes without speech or use; null: never'),
       customWords: z.array(z.string().min(2).max(CUSTOM_WORD_CHARS)).max(CUSTOM_WORDS_MAX).optional().describe(`The words speech recognition spells right in every meeting, replacing the list: names, products, acronyms and terms of the person's field that it would mishear, at most ${CUSTOM_WORDS_MAX}. Read the list with settings_get and give it whole with the words added or taken out. A meeting's own names and terms (its participants, setup and material) need not be here: Prepped gives them by itself.`),
       answerWait: z.enum(ANSWER_WAITS).optional().describe('How long the other side\'s pause lasts before their turn counts as finished and is answered: quick (0.8 s), balanced (1.5 s, the default) or patient (2.5 s, for people who pause mid-question)'),
@@ -529,7 +542,7 @@ export const OPERATIONS: Operation[] = [
         ...(input.hideFromScreenShare !== undefined ? { hideFromScreenShare: input.hideFromScreenShare } : {}), ...(input.meetingDetection !== undefined ? { meetingDetection: input.meetingDetection } : {}),
         ...(input.otherSideInRoom !== undefined ? { otherSideInRoom: input.otherSideInRoom } : {}) };
       return settingsOut(await (await context.client()).request('PATCH', '/api/settings/switches', { json: {
-        quickActions: input.quickActions, translateButton: input.translateButton, ...(input.customWords ? { customWords: input.customWords } : {}),
+        quickActions: input.quickActions, translateButton: input.translateButton, ...(input.codingComments !== undefined ? { codingComments: input.codingComments } : {}), ...(input.customWords ? { customWords: input.customWords } : {}),
         ...(input.autoPrepare !== undefined ? { autoPrepare: { on: input.autoPrepare } } : {}), ...(input.endAfterSilenceMinutes !== undefined ? { endAfterSilenceMinutes: input.endAfterSilenceMinutes } : {}),
         ...(input.answerWait ? { answerWait: input.answerWait } : {}), ...(input.pocketHints ? { pocketHints: input.pocketHints } : {}), ...(Object.keys(device).length ? { device } : {}),
       } }));
@@ -554,10 +567,10 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'meetings_list', title: 'List meetings', effect: 'read',
-    description: 'The account\'s meetings with their type, status (planned, live, completed), time, group, purpose and participants: newest change first, or by time with sort start (soonest first from a given from, latest first otherwise). from and to keep the meetings of a time span, such as this week\'s or the ones still to come (from now); participant keeps those with a person. To find meetings by what was said or written in them, use meetings_search.',
+    description: 'The account\'s meetings with their type, status (planned, live, completed), time, resumed/lastActivityAt, group, purpose and participants: newest change first, or by time with sort start (soonest first from a given from, latest first otherwise). from and to match any meeting whose scheduled time, start, resume, or end overlaps the time span (so resumed multi-day meetings always appear for today\'s date); participant keeps those with a person. To read a meeting directly in one call, use meetings_read. To find meetings by what was said or written in them, use meetings_search.',
     input: { status: z.enum(['planned', 'live', 'completed']).optional(), group: uuid('group').optional(), search: z.string().max(200).optional().describe('Words in the title, purpose or participants'),
       participant: z.string().min(1).max(120).optional().describe('Only meetings with this person: a name, or part of one, as in their participants'),
-      from: spanBound.optional().describe('Only meetings at or after this time: a date (2026-11-02), a local time (2026-11-02T09:00) in timeZone, an ISO time, or "now" for those still to come'),
+      from: spanBound.optional().describe('Only meetings active or scheduled at or after this time: a date (2026-11-02), a local time (2026-11-02T09:00) in timeZone, an ISO time, or "now" for those still to come'),
       to: spanBound.optional().describe('Only meetings before this time, written as from is'),
       timeZone: timeZone.optional(),
       sort: z.enum(['updated', 'start']).optional().describe('updated (default): newest change first. start: by the meeting\'s time, soonest first when from is given, latest first otherwise; meetings without a time last'),
@@ -567,12 +580,15 @@ export const OPERATIONS: Operation[] = [
       const words = input.search?.toLowerCase();
       const person = input.participant?.toLowerCase();
       const from = timeBound(context, input.from, input.timeZone), to = timeBound(context, input.to, input.timeZone);
-      // A meeting's time: when it started, or when it is planned.
-      const timeOf = (session: any) => { const at = session.startedAt ?? session.scheduledAt; return at ? Date.parse(at) : null; };
+      // A meeting's sort time: latest activity when looking newest-first, or start/scheduled when looking ahead from `from`.
+      const timeOf = (session: any) => {
+        const range = meetingActivityRange(session);
+        return from !== undefined ? (range.earliest ?? range.latest) : (range.latest ?? range.earliest);
+      };
       const found = (sessions as any[]).filter(session => (!input.status || session.status === input.status) && (!input.group || session.groupId === input.group)
         && (!words || `${session.title} ${session.purpose} ${(session.participants as string[]).join(' ')}`.toLowerCase().includes(words))
         && (!person || (session.participants as string[]).some(name => name.toLowerCase().includes(person)))
-        && (from === undefined && to === undefined || (() => { const at = timeOf(session); return at !== null && (from === undefined || at >= from) && (to === undefined || at < to); })()));
+        && meetingOverlapsSpan(session, from, to));
       if (input.sort === 'start') found.sort((a, b) => { const x = timeOf(a), y = timeOf(b); return x === null ? (y === null ? 0 : 1) : y === null ? -1 : from !== undefined ? x - y : y - x; });
       return { meetings: found.slice(0, input.limit ?? 50).map(meetingBrief), total: found.length };
     },
@@ -605,7 +621,7 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'meetings_get', title: 'Show a meeting', effect: 'read', positional: 'meeting',
-    description: 'A meeting in full, with everything meetings_create and meetings_update set under the names they take (type, start, group, setup, purpose, participants, instructions, model, language, answers, keepRecord, limitCredits, speed, reasoning, and readScreen: this computer\'s choice, null where Prepped keeps none) and the credits it used, its documents (material_get reads one), its projects with their indexing state, its calendar event, its preparation and its rehearsals.',
+    description: 'A meeting in full, with everything meetings_create and meetings_update set under the names they take (type, start, group, setup, purpose, participants, instructions, model, language, answers, keepRecord, limitCredits, speed, reasoning, agentAccess, and readScreen: this computer\'s choice, null where Prepped keeps none) and the credits it used, its recording runs (segments when resumed across days), its documents (material_get reads one), its projects with their indexing state, its calendar event, its preparation and its rehearsals.',
     input: { meeting: uuid('meeting') },
     async run(context, input) {
       const client = await context.client();
@@ -614,30 +630,168 @@ export const OPERATIONS: Operation[] = [
       const projects = projectListOut(await client.request('GET', `/api/sessions/${input.meeting}/projects`));
       // Its rehearsals (server/rehearsals.ts): each held in the app beforehand, apart from the meeting.
       const rehearsals = detail.session.rehearsalOf ? [] : (await client.request('GET', `/api/sessions/${input.meeting}/rehearsals`)).rehearsals as any[];
-      return { meeting: { ...meetingOut(detail.session), readScreen: await readsScreenAtStart(client, input.meeting) }, documents: detail.documents.map(documentOut), projects: projects.projects, groupProjects: projects.groupProjects, projectsElsewhere: projects.elsewhere ?? null,
+      const analyzed = analyzeMeetingRuns(detail);
+      return { meeting: { ...meetingOut(detail.session), readScreen: await readsScreenAtStart(client, input.meeting) },
+        runs: analyzed.runs, runsCount: analyzed.runs.length,
+        notesState: detail.notes, hasNotes: notesOf(detail) !== null,
+        ...(detail.agentAccessApplied ? { agentAccessApplied: detail.agentAccessApplied } : {}),
+        documents: detail.documents.map(documentOut), projects: projects.projects, groupProjects: projects.groupProjects, projectsElsewhere: projects.elsewhere ?? null,
         calendarEvent: detail.calendarEvent, preparation: prepOut(prep), transcriptPieces: detail.transcripts.length, messages: detail.messages.length,
         rehearsals: rehearsals.map(item => ({ id: item.id, status: item.status, startedAt: item.startedAt, endedAt: item.endedAt, durationSeconds: item.durationSeconds, creditsUsed: creditsForCost(item.costMicro) })) };
     },
   }),
   operation({
+    name: 'meetings_read', title: 'Find and read a meeting in one call', effect: 'read',
+    description: 'All-in-one read-only lookup for meetings: finds the right meeting by ID, by latest activity (e.g. "today\'s meeting", including resumed multi-day meetings), by date range (from/to), by participant/group, or by keyword query, and returns its metadata, recording runs (segments), notes, and sliced transcript/messages in a SINGLE tool call. For resumed multi-run meetings, defaults to run "latest" so you immediately get today\'s segment without overflowing context; pass run "all" or a 1-based run number to read earlier runs.',
+    input: {
+      meeting: uuid('meeting').optional().describe('Specific meeting id, if already known'),
+      query: z.string().min(1).max(200).optional().describe('Search words or natural question to locate the meeting (e.g. title, topic, or "today")'),
+      from: spanBound.optional().describe('Find meetings active/scheduled at or after this time (e.g. "2026-12-02")'),
+      to: spanBound.optional().describe('Find meetings active/scheduled before this time'),
+      status: z.enum(['planned', 'live', 'completed']).optional().describe('Filter by status (e.g. completed or live)'),
+      participant: z.string().min(1).max(120).optional().describe('Filter by participant or speaker name'),
+      group: uuid('group').optional().describe('Filter by session group id'),
+      latest: z.boolean().optional().describe('When no meeting id is given, pick the most recently active matching meeting (default true)'),
+      run: z.union([z.literal('latest'), z.literal('all'), z.number().int().min(1)]).optional().describe('Which recording segment to return: "latest" (default for multi-run resumed meetings), "all", or 1-based run index'),
+      include: z.array(z.enum(['transcript', 'messages', 'notes', 'pocketHints', 'documents'])).optional().describe('Sections to include (default: ["notes", "transcript", "messages"])'),
+      limit: z.number().int().min(1).max(2000).optional().describe('Maximum transcript turns to return (default 400)'),
+      offset: z.number().int().min(0).optional().describe('Transcript turn offset for pagination'),
+      timeZone: timeZone.optional(),
+    },
+    async run(context, input) {
+      const client = await context.client();
+      const fromMs = timeBound(context, input.from, input.timeZone);
+      const toMs = timeBound(context, input.to, input.timeZone);
+      let meetingId = input.meeting ?? null;
+      let otherMatches: any[] = [];
+
+      if (!meetingId) {
+        if (input.query) {
+          const zone = input.timeZone ?? context.timeZone;
+          const found = await client.request('GET', '/api/sessions/search', { query: {
+            q: input.query, limit: '10',
+            ...(input.group ? { group: input.group } : {}),
+            ...(fromMs !== undefined ? { from: new Date(fromMs).toISOString() } : {}),
+            ...(toMs !== undefined ? { to: new Date(toMs).toISOString() } : {}),
+            ...(input.participant ? { participant: input.participant } : {}),
+            ...(zone ? { timeZone: zoneOf(context, zone) } : {}),
+          } });
+          const hits = (found.results as any[]).filter(hit => !input.status || hit.meeting.status === input.status);
+          if (hits.length) {
+            meetingId = hits[0]!.meeting.id;
+            otherMatches = hits.slice(1, 6).map(hit => ({ id: hit.meeting.id, title: hit.meeting.title, status: hit.meeting.status, startedAt: hit.meeting.startedAt, endedAt: hit.meeting.endedAt }));
+          }
+        }
+        if (!meetingId) {
+          const { sessions } = await client.request('GET', '/api/sessions');
+          const person = input.participant?.toLowerCase();
+          const words = input.query?.toLowerCase();
+          const matched = (sessions as any[]).filter(session =>
+            (!input.status || session.status === input.status)
+            && (!input.group || session.groupId === input.group)
+            && (!person || (session.participants as string[]).some(name => name.toLowerCase().includes(person)))
+            && (!words || `${session.title} ${session.purpose} ${(session.participants as string[]).join(' ')}`.toLowerCase().includes(words))
+            && meetingOverlapsSpan(session, fromMs, toMs));
+          // Prefer completed/live meetings with recent activity when asking for today's / latest discussion.
+          matched.sort((a, b) => {
+            const aActive = a.status === 'live' || a.status === 'completed' ? 1 : 0;
+            const bActive = b.status === 'live' || b.status === 'completed' ? 1 : 0;
+            if (input.status === undefined && aActive !== bActive) return bActive - aActive;
+            const aTime = Date.parse(meetingActivityRange(a).lastActivityAt ?? a.updatedAt ?? '') || 0;
+            const bTime = Date.parse(meetingActivityRange(b).lastActivityAt ?? b.updatedAt ?? '') || 0;
+            return bTime - aTime;
+          });
+          if (!matched.length) return { found: false, meetings: [], message: 'No matching accessible meeting found for those filters.' };
+          meetingId = matched[0]!.id;
+          otherMatches = matched.slice(1, 6).map(meetingBrief);
+        }
+      }
+
+      const detail = await client.request('GET', `/api/sessions/${meetingId}`);
+      const session = detail.session;
+      const analyzed = analyzeMeetingRuns(detail);
+      const effectiveRun = input.run ?? (analyzed.runs.length > 1 && fromMs === undefined && toMs === undefined ? 'latest' : 'all');
+      const sliced = sliceMeetingTurns(analyzed, { run: effectiveRun, fromMs: input.run ? undefined : fromMs, toMs: input.run ? undefined : toMs, limit: input.limit ?? 400, offset: input.offset });
+      const want = new Set(input.include ?? ['notes', 'transcript', 'messages']);
+      const allMessages = (detail.messages as any[]).map(message => ({ role: message.role === 'user' ? 'question' : 'answer', kind: message.kind, text: message.content, status: message.status, model: message.model ?? null, at: message.createdAt }));
+      const scopedMessages = sliced.windowStartMs !== null || sliced.windowEndMs !== null
+        ? allMessages.filter(m => {
+          const t = Date.parse(m.at ?? '');
+          if (!Number.isFinite(t)) return true;
+          if (sliced.windowStartMs !== null && t < sliced.windowStartMs) return false;
+          if (sliced.windowEndMs !== null && t > sliced.windowEndMs) return false;
+          return true;
+        })
+        : allMessages;
+      const allHints = ((detail.pocketHints ?? []) as any[]).map(hint => ({ topic: hint.topic, headline: hint.headline, facts: hint.facts, say: hint.line, sources: hint.sources, heard: hint.quote, at: hint.createdAt }));
+
+      return {
+        found: true,
+        meeting: { id: session.id, title: session.title, type: session.mode, status: session.status, start: session.scheduledAt, startedAt: session.startedAt, resumedAt: session.resumedAt ?? null, endedAt: session.endedAt, participants: session.participants, purpose: session.purpose, group: session.groupId, agentAccess: session.agentAccess ?? 'full' },
+        ...(detail.agentAccessApplied ? { agentAccessApplied: detail.agentAccessApplied } : {}),
+        runs: analyzed.runs,
+        runsCount: analyzed.runs.length,
+        selectedRun: sliced.selectedRun,
+        totalMatchedTurns: sliced.totalMatchedTurns,
+        truncated: sliced.truncated,
+        notesState: detail.notes,
+        ...(want.has('notes') ? { notes: notesOf(detail) } : {}),
+        ...(want.has('transcript') ? { transcript: sliced.turns } : {}),
+        ...(want.has('messages') ? { messages: scopedMessages } : {}),
+        ...(want.has('pocketHints') ? { pocketHints: allHints } : {}),
+        ...(want.has('documents') ? { documents: (detail.documents ?? []).map(documentOut) } : {}),
+        ...(otherMatches.length ? { otherMatches } : {}),
+      };
+    },
+  }),
+  operation({
     name: 'meetings_record', title: 'Read a meeting\'s record', effect: 'read', positional: 'meeting',
-    description: 'What was said and answered in a meeting: the transcript by speaker turn, every question, answer and note Prepped wrote, and the pocket hints it showed (each card\'s topic, key point, facts, sentence to say, sources and the words that brought it up). As a document to read or send: format markdown (title, time, participants, the notes, the transcript with a time and a speaker on each turn, then the questions and answers and the pocket hints), text (the transcript as the meeting page\'s Export › Plain text gives it, for pasting into another AI tool or a chat) or docx (its Word document, saved to output). Times are shown in timeZone.',
+    description: 'What was said and answered in a meeting: the transcript by speaker turn (each with wall-clock `at` and 1-based recording `run`), detected recording `runs` (for resumed multi-day meetings), every question, answer and note Prepped wrote, and the pocket hints it showed (each card\'s topic, key point, facts, sentence to say, sources and the words that brought it up). Supports slicing by `run` ("latest", "all", or 1-based number), `from`/`to`, `include`, and `limit`/`offset` so resumed meetings stay concise. As a document to read or send: format markdown (title, time, participants, the notes, the transcript with a time and a speaker on each turn, then the questions and answers and the pocket hints), text (the transcript as the meeting page\'s Export › Plain text gives it, for pasting into another AI tool or a chat) or docx (its Word document, saved to output). Times are shown in timeZone.',
     input: { meeting: uuid('meeting'), format: z.enum(['json', 'markdown', 'text', 'docx']).optional().describe('json (default), markdown, text or docx'),
+      run: z.union([z.literal('latest'), z.literal('all'), z.number().int().min(1)]).optional().describe('Which recording segment to include: "latest", "all" (default), or 1-based run number'),
+      from: spanBound.optional().describe('Only turns/messages at or after this time'),
+      to: spanBound.optional().describe('Only turns/messages before this time'),
+      include: z.array(z.enum(['transcript', 'messages', 'notes', 'pocketHints'])).optional().describe('JSON sections to include (default: all)'),
+      limit: z.number().int().min(1).max(2000).optional().describe('Maximum transcript turns to return'),
+      offset: z.number().int().min(0).optional().describe('Transcript turn offset for pagination'),
       timeZone: timeZone.optional(), output: z.string().optional().describe('docx: the file or folder to save it in (default: the current folder)') },
     async run(context, input) {
       const client = await context.client();
       const detail = await client.request('GET', `/api/sessions/${input.meeting}`);
       if (input.format && input.format !== 'json') return meetingDocument(context, detail, input.format, input.timeZone, input.output);
       const session = detail.session;
+      const analyzed = analyzeMeetingRuns(detail);
+      const fromMs = timeBound(context, input.from, input.timeZone);
+      const toMs = timeBound(context, input.to, input.timeZone);
+      const sliced = sliceMeetingTurns(analyzed, { run: input.run ?? 'all', fromMs, toMs, limit: input.limit, offset: input.offset });
+      const want = new Set(input.include ?? ['transcript', 'messages', 'notes', 'pocketHints']);
+      const allMessages = (detail.messages as any[]).map(message => ({ role: message.role === 'user' ? 'question' : 'answer', kind: message.kind, text: message.content, status: message.status, model: message.model ?? null, at: message.createdAt }));
+      const messages = sliced.windowStartMs !== null || sliced.windowEndMs !== null
+        ? allMessages.filter(m => {
+          const t = Date.parse(m.at ?? '');
+          if (!Number.isFinite(t)) return true;
+          if (sliced.windowStartMs !== null && t < sliced.windowStartMs) return false;
+          if (sliced.windowEndMs !== null && t > sliced.windowEndMs) return false;
+          return true;
+        })
+        : allMessages;
       return {
-        meeting: { id: session.id, title: session.title, type: session.mode, status: session.status, startedAt: session.startedAt, endedAt: session.endedAt, participants: session.participants },
-        transcript: (detail.turns as any[]).map(turn => ({ source: turn.source, speaker: turn.speakerName ?? turn.speaker?.label ?? (turn.source === 'microphone' ? 'me' : null), startMs: turn.startMs, text: turn.text })),
-        // Pieces saved outside a turn (typed by hand, or before turns existed).
-        otherTranscript: (detail.transcripts as any[]).filter(piece => !piece.turnId).map(piece => ({ source: piece.source, at: piece.createdAt, text: piece.text })),
-        messages: (detail.messages as any[]).map(message => ({ role: message.role === 'user' ? 'question' : 'answer', kind: message.kind, text: message.content, status: message.status, model: message.model ?? null, at: message.createdAt })),
-        notes: notesOf(detail),
+        meeting: { id: session.id, title: session.title, type: session.mode, status: session.status, startedAt: session.startedAt, resumedAt: session.resumedAt ?? null, endedAt: session.endedAt, participants: session.participants, agentAccess: session.agentAccess ?? 'full' },
+        ...(detail.agentAccessApplied ? { agentAccessApplied: detail.agentAccessApplied } : {}),
+        runs: analyzed.runs,
+        runsCount: analyzed.runs.length,
+        selectedRun: sliced.selectedRun,
+        totalMatchedTurns: sliced.totalMatchedTurns,
+        truncated: sliced.truncated,
+        ...(want.has('transcript') ? {
+          transcript: sliced.turns,
+          // Pieces saved outside a turn (typed by hand, or before turns existed).
+          otherTranscript: (detail.transcripts as any[]).filter(piece => !piece.turnId).map(piece => ({ source: piece.source, at: piece.createdAt, text: piece.text })),
+        } : {}),
+        ...(want.has('messages') ? { messages } : {}),
+        ...(want.has('notes') ? { notes: notesOf(detail), notesState: detail.notes } : {}),
         // A service before pocket hints (0.38.9) sends none.
-        pocketHints: ((detail.pocketHints ?? []) as any[]).map(hint => ({ topic: hint.topic, headline: hint.headline, facts: hint.facts, say: hint.line, sources: hint.sources, heard: hint.quote, at: hint.createdAt })),
+        ...(want.has('pocketHints') ? { pocketHints: ((detail.pocketHints ?? []) as any[]).map(hint => ({ topic: hint.topic, headline: hint.headline, facts: hint.facts, say: hint.line, sources: hint.sources, heard: hint.quote, at: hint.createdAt })) } : {}),
       };
     },
   }),
@@ -658,6 +812,17 @@ export const OPERATIONS: Operation[] = [
       if (!input.write || now.notesState !== 'ready') return now;
       await client.request('POST', `/api/sessions/${input.meeting}/notes`, { json: {} });
       return { ...await read(), notesState: 'writing' };
+    },
+  }),
+  operation({
+    name: 'meetings_review', title: 'Read or write the debrief of a meeting I led', effect: 'write', positional: 'meeting',
+    description: 'The debrief of a meeting the person led and asked the questions in (an interview with setup.myRole interviewer, user research they ran, a media interview or podcast where they asked, or a meeting they hosted with an agenda), as the meeting page\'s Interviewer debrief shows it: a summary, how deeply each topic of their question list or agenda was covered with a quote, the moments worth a follow-up they missed with a question to ask, leading questions with neutral rewrites, what they did well, and tips for the next one. write true writes it from the transcript (a few minutes of conversation at least), free within the meeting\'s free allowance; writing again replaces it. Without write it gives the one written, or review null. A meeting where the person answered (an interview they took) has no debrief: use meetings_notes.',
+    input: { meeting: uuid('meeting'), write: z.boolean().optional().describe('Write the debrief now (default false: only read it)'),
+      language: z.enum(['en', 'zh-CN', 'ja', 'ko', 'es', 'fr']).optional().describe('Language to write it in (default the person\'s interface language)') },
+    async run(context, input) {
+      const client = await context.client();
+      const route = `/api/sessions/${input.meeting}/inquiry/review`;
+      return input.write ? client.request('POST', route, { json: input.language ? { locale: input.language } : {} }) : client.request('GET', route);
     },
   }),
   operation({
@@ -766,7 +931,7 @@ export const OPERATIONS: Operation[] = [
     description: 'Creates a planned meeting with its type, time, purpose, participants, setup fields, instructions, switches (when to answer, keeping its record, its spending limit, the provider\'s speed, how long the model thinks before answering, whether this computer reads the shared screen from its start) and material (up to 8 documents; a folder of more goes in with projects_add). In a group, it starts from the group\'s setup. A repeating group makes its meetings itself: its next one is groups_get nextMeeting (a meeting of it that was not held moves on to the next time), so change that one with meetings_update; a second meeting of the group on the same day is refused. Choose each option from the person\'s words and files, leave the others to their defaults, and afterwards tell the person each choice and why; a meeting in their calendar is made with calendar_setup instead.',
     input: { title: z.string().min(1).max(120), type: type.optional(), start: start.optional(), timeZone: timeZone.optional(), purpose: purpose.optional(),
       participants: participants.optional(), instructions: instructions.optional(), setup: setup.optional(), group: uuid('group').optional().describe('Put the meeting in this session group. A repeating group makes its meetings itself: prepare its next meeting (groups_get nextMeeting) with meetings_update rather than creating another.'),
-      model: model.optional(), language: answerLanguage.optional(), ...meetingSwitches, readScreen: readScreen.optional(), ...materialInput },
+      model: model.optional(), language: answerLanguage.optional(), ...meetingSwitches, agentAccess: agentAccessField, readScreen: readScreen.optional(), ...materialInput },
     async run(context, input) {
       const material = await readMaterial(context, input);
       roomFor(0, material);
@@ -797,13 +962,16 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'meetings_update', title: 'Change a meeting', effect: 'write', positional: 'meeting',
-    description: 'Changes a meeting\'s title, type, time, purpose, participants, instructions, setup fields (only those given; responseStyle fields go over the saved ones), group, model, language or switches (when to answer, keeping its record, its spending limit, the provider\'s speed, how long the model thinks before answering, whether this computer reads the shared screen from its start). start null removes its time; group puts it in a group (a meeting made apart joins its series this way), null takes it out. Change what the person asks for and what their new words or files show, by the same rules as meetings_create, and tell them what changed.',
+    description: 'Changes a meeting\'s title, type, time, purpose, participants, instructions, setup fields (only those given; responseStyle fields go over the saved ones), group, model, language, switches (when to answer, keeping its record, its spending limit, the provider\'s speed, how long the model thinks before answering, agentAccess privacy level, whether this computer reads the shared screen from its start), and optionally attaches material (files, urls, text) in the same call. start null removes its time; group puts it in a group (a meeting made apart joins its series this way), null takes it out. Change what the person asks for and what their new words or files show, by the same rules as meetings_create, and tell them what changed.',
     input: { meeting: uuid('meeting'), title: z.string().min(1).max(120).optional(), type: type.optional(), start: start.nullable().optional(), timeZone: timeZone.optional(),
       purpose: purpose.optional(), participants: participants.optional(), instructions: instructions.optional(), setup: setup.optional(),
-      group: uuid('group').nullable().optional(), model: model.optional(), language: answerLanguage.optional(), ...meetingSwitches, readScreen: readScreen.optional() },
+      group: uuid('group').nullable().optional(), model: model.optional(), language: answerLanguage.optional(), ...meetingSwitches, agentAccess: agentAccessField, readScreen: readScreen.optional(), ...materialInput },
     async run(context, input) {
+      const material = await readMaterial(context, input);
       const client = await context.client();
-      const { session } = await client.request('GET', `/api/sessions/${input.meeting}`);
+      const detail = await client.request('GET', `/api/sessions/${input.meeting}`);
+      const session = detail.session;
+      if (material.parts.length + material.urls.length > 0) roomFor((detail.documents ?? []).length, material);
       const screen = input.readScreen === undefined ? {} : { readScreen: await setReadScreen(client, input.meeting, input.readScreen) };
       const mode = input.type ?? session.mode;
       const change = {
@@ -815,7 +983,10 @@ export const OPERATIONS: Operation[] = [
         ...(input.setup ? { setup: mergedSetup(session, mode, input.setup) } : {}), ...switchesOf(input),
       };
       const changed = Object.keys(change).length ? await changeMeeting(client, input.meeting, change) : session;
-      return { meeting: { ...meetingOut(changed), ...screen }, ...await preparation(client, input.meeting) };
+      const documents = material.parts.length + material.urls.length > 0
+        ? (await attach(client, `/api/sessions/${input.meeting}`, material)).map(documentOut)
+        : undefined;
+      return { meeting: { ...meetingOut(changed), ...screen }, ...(documents ? { documents } : {}), ...await preparation(client, input.meeting) };
     },
   }),
   operation({
@@ -836,7 +1007,7 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'trash_list', title: 'Show the Trash', effect: 'read',
-    description: 'What the person deleted in the last 30 days and can still put back: meetings, documents of meetings and groups, resumes and groups, newest first, each with its id (for trash_restore), what it is, its title, where it was (a document\'s meeting or group), when it was deleted and when it goes for good.',
+    description: 'What the person deleted in the last 30 days and can still put back: meetings, documents of meetings and groups, resumes, groups and questions of their own, newest first, each with its id (for trash_restore), what it is, its title, where it was (a document\'s meeting or group), when it was deleted and when it goes for good.',
     input: {},
     async run(context) { return (await context.client()).request('GET', '/api/trash'); },
   }),
@@ -879,7 +1050,7 @@ export const OPERATIONS: Operation[] = [
   operation({
     name: 'groups_create', title: 'Create a session group or a repeating meeting', effect: 'write',
     description: 'Creates a session group: meetings that share a setup and material. With repeat (weekly on days, or monthly) it is a series such as a weekly lab or team meeting: Prepped makes its next meeting by itself, each one starting from the group\'s setup and the previous meeting\'s purpose, participants, instructions, language and switches. Those given here go to the first meeting and carry on to the next ones; how the answers read for every meeting (myRole, responseStyle, speechLanguage) goes in setup. files, urls and text become the group\'s material, which every meeting of the group reads (up to 8 documents; a folder of more goes in with projects_add). memory turns the series\' shared memory on or off. An interview group is a job target for one job: give company, role and jobDescription in setup, and stage, postingUrl and location; its interviews (meetings_create with group) are its rounds. Choose each option from the person\'s words and files, leave the others to their defaults, and afterwards tell the person each choice and why.',
-    input: { name: z.string().min(1).max(120), type, setup: setup.optional(), ...repeatInput, ...seriesMeeting, memory: groupMemory.optional(), ...jobInput, ...materialInput },
+    input: { name: z.string().min(1).max(120), type, setup: setup.optional(), agentAccess: agentAccessField, ...repeatInput, ...seriesMeeting, memory: groupMemory.optional(), ...jobInput, ...materialInput },
     async run(context, input) {
       const meetingChange = seriesMeetingChange(input);
       if (!input.repeat && Object.keys(meetingChange).length) throw new PreppedError(`${Object.keys(input).filter(key => key in seriesMeeting).join(', ')} belong to the meetings of a repeating group. Give repeat, or create the meeting with meetings_create and group.`);
@@ -889,7 +1060,7 @@ export const OPERATIONS: Operation[] = [
       roomFor(0, material);
       const client = await context.client();
       const groupSetup = await withNewestResume(client, { ...input.setup, mode: input.type });
-      const { group } = await client.request('POST', '/api/groups', { json: { name: input.name, mode: input.type, setup: groupSetup } });
+      const { group } = await client.request('POST', '/api/groups', { json: { name: input.name, mode: input.type, setup: groupSetup, ...(input.agentAccess ? { agentAccess: input.agentAccess } : {}) } });
       // After the group exists, a failure says so, so the agent can carry on with it.
       try {
         if (input.memory !== undefined) await client.request('PUT', `/api/groups/${group.id}/memory/enabled`, { json: { enabled: input.memory } });
@@ -911,21 +1082,23 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'groups_update', title: 'Change a session group or its repeat rule', effect: 'write', positional: 'group',
-    description: 'Changes a group\'s name, type or setup fields (only those given; responseStyle fields go over the saved ones), sets its repeat rule (repeat weekly or monthly with days and time) or ends it (repeat none), and turns its shared memory on or off. purpose, participants, instructions, language and the meeting switches change the group\'s next planned meeting, and the meetings after it carry them on. stage, postingUrl and location change an interview group\'s job target.',
-    input: { group: uuid('group'), name: z.string().min(1).max(120).optional(), type: type.optional(), setup: setup.optional(), ...repeatInput,
+    description: 'Changes a group\'s name, type or setup fields (only those given; responseStyle fields go over the saved ones), sets its repeat rule (repeat weekly or monthly with days and time) or ends it (repeat none), pauses or resumes a repeating group, and turns its shared memory on or off. purpose, participants, instructions, language and the meeting switches change the group\'s next planned meeting, and the meetings after it carry them on. stage, postingUrl and location change an interview group\'s job target.',
+    input: { group: uuid('group'), name: z.string().min(1).max(120).optional(), type: type.optional(), setup: setup.optional(), agentAccess: z.enum(AGENT_ACCESS_LEVELS).optional().describe('Privacy boundary for all meetings in this group: full, summary_only, or hidden. Agents may tighten but never relax it.'), ...repeatInput,
       repeat: z.enum(['weekly', 'monthly', 'none']).optional().describe('weekly or monthly sets a new repeat rule (see groups_create); none stops making meetings'),
+      paused: z.boolean().optional().describe('true pauses a repeating group (a break, a holiday): no new meetings are made and none is prepared automatically, and the repeat rule is kept; false resumes it and makes the next meeting. groups_get shows seriesPaused'),
       ...seriesMeeting, memory: groupMemory.optional(), ...jobInput },
     async run(context, input) {
       const client = await context.client();
       const { group, sessions } = await client.request('GET', `/api/groups/${input.group}`);
       const mode = input.type ?? group.mode;
       if (Object.keys(jobChange(input)).length && mode !== 'interview') throw new PreppedError('stage, postingUrl and location belong to an interview group (a job target).');
-      if (input.name || input.type || input.setup) {
-        await client.request('PATCH', `/api/groups/${input.group}`, { json: { ...(input.name ? { name: input.name } : {}), ...(input.type ? { mode } : {}), ...(input.setup ? { setup: mergedSetup(group, mode, input.setup) } : {}) } });
+      if (input.name || input.type || input.setup || input.agentAccess) {
+        await client.request('PATCH', `/api/groups/${input.group}`, { json: { ...(input.name ? { name: input.name } : {}), ...(input.type ? { mode } : {}), ...(input.setup ? { setup: mergedSetup(group, mode, input.setup) } : {}), ...(input.agentAccess ? { agentAccess: input.agentAccess } : {}) } });
       }
       if (input.memory !== undefined) await client.request('PUT', `/api/groups/${input.group}/memory/enabled`, { json: { enabled: input.memory } });
       const job = mode === 'interview' ? jobOut(Object.keys(jobChange(input)).length ? await client.request('PATCH', `/api/job-targets/${input.group}`, { json: jobChange(input) }) : await client.request('GET', `/api/job-targets/${input.group}`)) : undefined;
       const schedule = input.repeat ? await client.request('PUT', `/api/groups/${input.group}/recurrence`, { json: { recurrence: input.repeat === 'none' ? null : repeatRule({ ...input, repeat: input.repeat }, context) } }) : null;
+      if (input.paused !== undefined) await client.request('PUT', `/api/groups/${input.group}/series-pause`, { json: { paused: input.paused } });
       const meetingChange = seriesMeetingChange(input);
       let nextMeeting = null;
       if (Object.keys(meetingChange).length) {
@@ -1123,7 +1296,7 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'talk_script', title: 'Set a presentation\'s draft script', effect: 'write',
-    description: 'Gives a presentation meeting the person\'s draft script: what they plan to say, as a reference that the outline and what to say on each slide follow (content, order, examples); the wording is fitted to the slides and the time. Give `text`, or `file` (TXT, Markdown, DOCX or PDF on this computer); an empty text removes it.',
+    description: 'Gives a presentation meeting the person\'s draft script: what they plan to say. With setup.scriptUse draft (the default) the outline and what to say on each slide follow its content, order and examples, with the wording fitted to the slides and the time. With scriptUse verbatim it is shown as written: a script whose headings name the slides ("## 3. Title", "Slide 3:", "第3页", or one heading a slide) gives each slide its own words at once, with no model and no credits, and a talk without an outline gets one from those headings (their [0:40–1:40] time marks give the minutes). Give `text`, or `file` (TXT, Markdown, DOCX or PDF on this computer); an empty text removes it.',
     input: { meeting: uuid('meeting'), text: z.string().max(60_000).optional().describe('The draft script'), file: z.string().min(1).optional().describe('Path of a file holding the draft script') },
     async run(context, input) {
       if ((input.text === undefined) === (input.file === undefined)) throw new PreppedError('Give either text or file.');
@@ -1160,9 +1333,30 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'talk_follow', title: 'Follow a presentation\'s slides on screen', effect: 'write',
-    description: 'Turns on or off whether the desktop app reads which slide is on the person\'s screen during the talk (with the provider\'s low-cost model with screen support, each time the screen settles on a new slide).',
+    description: 'Turns on or off whether the desktop app reads which slide is on the person\'s screen during the talk: each time the screen settles, a slide filling the screen is matched against the slides\' images on the computer (at once, for nothing), and anything else is read by the provider\'s low-cost model with screen support.',
     input: { meeting: uuid('meeting'), follow: z.enum(['on', 'off']).describe('on: follow the slides on screen; off: do not read the screen') },
     async run(context, input) { return talkOut((await (await context.client()).request('PUT', `/api/sessions/${input.meeting}/talk/follow`, { json: { follow: input.follow === 'on' } })).talk); },
+  }),
+  operation({
+    name: 'talk_previews', title: 'Show how a talk looks in the overlay', effect: 'read',
+    description: 'Pictures of the overlay during a talk in each of its three styles (setup.teleprompter of a presentation), for the person to choose when they are unsure: paragraph, what to say on the slide as a paragraph in normal type; large, the large teleprompter as one line of large type gliding sideways as the person reads, the word they are at lit, the sentence and the ones after it below; lines, the same teleprompter as a few lines of large type gliding up. Both large styles have steps to the next or previous phrase and sentence. Show the pictures to the person with a line on each, then set their choice with meetings_update.',
+    input: { language: z.enum(['en', 'zh']).optional().describe('The pictures\' language: zh for a person who writes Chinese, en otherwise (default en)') },
+    async run(context, input) {
+      const client = await context.client();
+      const language = input.language ?? 'en';
+      const styles = [
+        { style: 'paragraph', shows: 'What to say on the slide on screen, as a paragraph in normal type, with what comes next under it. Suits a person who glances at it and talks freely.' },
+        { style: 'large', shows: 'One line of large type gliding sideways as the person reads, the word they are at lit; the sentence and the ones after it below in reading type; steps by phrase and sentence (buttons and shortcuts). Suits reading a script word for word from a distance with the eyes on one line.' },
+        { style: 'lines', shows: 'A few lines of large type gliding up as the person reads, the word they are at lit; the same steps. Suits reading a script word for word from a distance with more of it in view.' },
+      ];
+      const images: ResultImage[] = [];
+      for (const { style } of styles) {
+        const picture = await client.download(`/app/talk-previews/${style}-${language}.png`);
+        if (picture.type !== 'image/png') throw new PreppedError('This Prepped has no pictures of the talk\'s styles. Update Prepped to show them.');
+        images.push({ mimeType: 'image/png', data: picture.data.toString('base64') });
+      }
+      return { styles, pictures: styles.map((item, index) => `${item.style}: picture ${index + 1}`), [IMAGES]: images };
+    },
   }),
 
   // Calendar
@@ -1180,13 +1374,29 @@ export const OPERATIONS: Operation[] = [
   }),
   operation({
     name: 'calendar_setup', title: 'Set up a calendar event', effect: 'write', positional: 'event',
-    description: 'Makes a planned Prepped meeting from a calendar event (its time, title, description, guests and call link), following the event when it moves. keepSeries puts every occurrence of a repeating event into one session group.',
+    description: 'Makes a planned Prepped meeting from a calendar event (its time, title, description, guests and call link), following the event when it moves. Optionally sets purpose, participants, instructions, setup, language, agentAccess and attaches material (files, urls, text) in the same single call. keepSeries puts every occurrence of a repeating event into one session group.',
     input: { event: z.string().min(1).max(600).describe('The event\'s key from calendar_events'), type: type.optional().describe('Meeting type (default: the type the event looks like)'),
-      keepSeries: z.boolean().optional() },
+      keepSeries: z.boolean().optional(), purpose: purpose.optional(), participants: participants.optional(), instructions: instructions.optional(),
+      setup: setup.optional(), language: answerLanguage.optional(), ...meetingSwitches, agentAccess: agentAccessField, ...materialInput },
     async run(context, input) {
+      const material = await readMaterial(context, input);
+      roomFor(0, material);
       const client = await context.client();
       const { session } = await client.request('POST', `/api/calendar/events/${encodeURIComponent(input.event)}/meeting`, { json: { ...(input.type ? { mode: input.type } : {}), ...(input.keepSeries ? { keepSeries: true } : {}) } });
-      return { meeting: meetingOut(session), ...await preparation(client, session.id) };
+      const mode = input.type ?? session.mode;
+      const change = {
+        ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
+        ...(input.participants ? { participants: input.participants } : {}),
+        ...(input.instructions !== undefined ? { instructions: input.instructions } : {}),
+        ...(input.language ? { language: input.language } : {}),
+        ...(input.setup ? { setup: mergedSetup(session, mode, input.setup) } : {}),
+        ...switchesOf(input),
+      };
+      const updated = Object.keys(change).length ? await changeMeeting(client, session.id, change) : session;
+      const documents = material.parts.length + material.urls.length > 0
+        ? (await attach(client, `/api/sessions/${session.id}`, material)).map(documentOut)
+        : undefined;
+      return { meeting: meetingOut(updated), ...(documents ? { documents } : {}), ...await preparation(client, session.id) };
     },
   }),
   operation({
@@ -1273,11 +1483,13 @@ export const OPERATIONS: Operation[] = [
     description: 'Interview questions in Prepped\'s question bank and the person\'s own, with whether the person saved or answered each.',
     input: { query: z.string().max(300).optional(), category: z.enum(QUESTION_CATEGORIES).optional(), difficulty: z.enum(DIFFICULTIES).optional(),
       track: z.string().max(80).optional().describe('A role track such as software-engineering, product-management, data-analytics, design, sales'),
-      saved: z.boolean().optional(), answered: z.boolean().optional(), limit: z.number().int().min(1).max(100).optional().describe('At most this many (default 20)'),
+      saved: z.boolean().optional(), answered: z.boolean().optional(),
+      archived: z.boolean().optional().describe('true lists only the questions the person archived (default: the ones not archived)'),
+      limit: z.number().int().min(1).max(100).optional().describe('At most this many (default 20)'),
       language: z.enum(['en', 'zh', 'ja', 'ko', 'es', 'fr']).optional().describe('Show Prepped\'s library questions in this language (default en)') },
     async run(context, input) {
       const result = await (await context.client()).request('GET', '/api/question-bank', { query: { q: input.query, category: input.category, difficulty: input.difficulty, track: input.track,
-        saved: input.saved ? '1' : undefined, answered: input.answered ? '1' : undefined, limit: input.limit ?? 20 } });
+        saved: input.saved ? '1' : undefined, answered: input.answered ? '1' : undefined, archived: input.archived ? '1' : undefined, limit: input.limit ?? 20 } });
       return { total: result.total, questions: (result.questions as any[]).map(question => ({ id: question.id, text: (input.language && question.translations?.[input.language]?.text) || question.text,
         category: question.category, difficulty: question.difficulty ?? null, track: question.track ?? null, saved: question.saved, progress: question.progress ?? null })) };
     },
@@ -1321,6 +1533,18 @@ export const OPERATIONS: Operation[] = [
     description: 'Saves a question to the person\'s saved questions (saved true), as its star in the app does, or takes it out (saved false). questions_get shows whether it is saved, and questions_search with saved true lists them.',
     input: { question: z.string().min(1).max(100).describe('The question\'s id'), saved: z.boolean() },
     async run(context, input) { return (await context.client()).request('PUT', `/api/question-bank/${encodeURIComponent(input.question)}/saved`, { json: { saved: input.saved } }); },
+  }),
+  operation({
+    name: 'questions_archive', title: 'Archive a question', effect: 'write', positional: 'question',
+    description: 'Archives a question the person is done with (archived true), as the app\'s Archive does: it leaves their lists and reviews and keeps their answer notes; archived false brings it back. questions_search with archived true lists the archived ones.',
+    input: { question: z.string().min(1).max(100).describe('The question\'s id'), archived: z.boolean() },
+    async run(context, input) { return (await context.client()).request('PUT', `/api/question-bank/${encodeURIComponent(input.question)}/archived`, { json: { archived: input.archived } }); },
+  }),
+  operation({
+    name: 'questions_delete', title: 'Delete my own question', effect: 'delete', positional: 'question',
+    description: 'Deletes a question the person added (questions_add) with its answer notes. It goes to the trash, where trash_restore brings it back; Prepped\'s library questions are archived with questions_archive instead.',
+    input: { question: uuid('question') },
+    async run(context, input) { return (await context.client()).request('DELETE', `/api/question-bank/${input.question}`); },
   }),
   operation({
     name: 'questions_review', title: 'Rate a practised answer', effect: 'write',

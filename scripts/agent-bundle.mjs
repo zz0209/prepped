@@ -6,7 +6,7 @@ export const agentSources = ['cli', 'client', 'config', 'connect', 'detect-clien
   .map(name => `agent/src/${name}.ts`);
 const sharedSources = new Set([
   'agent-access', 'agent-client-identity', 'answer-frames', 'answer-mode', 'credit-units', 'custom-words', 'data-formats', 'interview-fields', 'job-target', 'languages',
-  'meeting-limit', 'meeting-options', 'overlay-inputs', 'question-categories', 'session-inputs', 'text-limits', 'transcript-blocks', 'transcript-export',
+  'meeting-limit', 'meeting-options', 'meeting-runs', 'overlay-inputs', 'question-categories', 'session-inputs', 'text-limits', 'transcript-blocks', 'transcript-export',
 ].map(name => `shared/${name}.ts`));
 
 /** Both the standalone bundle and the public Git export use the same reviewed source boundary. */

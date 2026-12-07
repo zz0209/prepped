@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { TEXT_LIMITS } from './text-limits.js';
 import { INTERVIEW_FIELDS, INTERVIEW_ROUNDS } from './interview-fields.js';
-import { AUTO_TRANSLATION, NO_TRANSLATION, TRANSLATION_LANGUAGES } from './meeting-options.js';
+import { AUTO_TRANSLATION, INQUIRY_PROACTIVITIES, NO_TRANSLATION, TRANSLATION_LANGUAGES } from './meeting-options.js';
 export { INTERVIEW_FIELDS, INTERVIEW_ROUNDS };
 
 // lecture: the person only listens (a lecture, a class, a seminar they attend); Prepped transcribes and translates,
@@ -25,6 +25,7 @@ export const SETUP_FIELD_LIMITS: Record<string, number> = {
   outlet: LINE, hostOrGuests: LINE, topic: AREA, audience: LINE,
   keyMessages: AREA, offLimitTopics: AREA, questionOutline: AREA,
   title: LINE, abstract: AREA, speaker: LINE, about: AREA,
+  researchGoal: AREA, protocol: AREA, participantProfile: LINE,
 };
 // Setups saved before 0.7.1, when every text field took up to 12,000 characters, are kept as they were saved: the
 // schema takes that much, and parseSessionSetup holds a changed field to its limit.
@@ -54,6 +55,14 @@ export type ResponseStyle = z.infer<typeof responseStyleSchema>;
 export function defaultResponseStyle(): ResponseStyle { return responseStyleSchema.parse({}); }
 export const MEETING_ROLES = ['host', 'presenter', 'participant', 'observer'] as const;
 export const MEDIA_ROLES = ['interviewee', 'interviewer'] as const;
+export const INTERVIEW_ROLES = ['candidate', 'interviewer'] as const;
+export const RESEARCH_ROLES = ['participant', 'interviewer'] as const;
+// A presentation's draft script: material Prepped writes what to say from, or the words to show as written.
+export const TALK_SCRIPT_USES = ['draft', 'verbatim'] as const;
+export type TalkScriptUse = typeof TALK_SCRIPT_USES[number];
+// How the overlay shows what to say in a presentation: a paragraph in normal type, or a teleprompter in large type.
+export const TELEPROMPTER_STYLES = ['paragraph', 'large', 'lines'] as const;
+export type TeleprompterStyle = typeof TELEPROMPTER_STYLES[number];
 // Questions the person expects in this conversation; preparation writes an answer for each.
 export const expectedQuestionsSchema = z.array(z.string().trim().min(1).max(600)).max(40);
 // The language people speak in the conversation, for speech recognition; 'auto' leaves it to the recognizer.
@@ -80,7 +89,7 @@ const style = {
   expectedQuestions: expectedQuestionsSchema.default([]).describe('Questions or discussion topics the person expects or was sent, one entry each in their own words, up to 40. A topic or description is welcome even without a specific question. Preparation finds relevant facts; practice turns topics into concrete questions and preserves specific questions. With more than 40, give the 40 that matter most here and attach the full list as a document (material_add), which preparation and answers also read. Leave it empty unless the person supplied entries.'),
   speechLanguage: z.enum(SPEECH_LANGUAGES).default('auto').describe('The language spoken in the meeting, for speech recognition (the answer language is the meeting\'s language). auto (default): more than one language is spoken, or it is not known. One code when everyone speaks it: en, zh (Mandarin), yue (Cantonese), ja, ko. Example: an English podcast: en; a Japanese client and a Chinese-speaking person: auto.'),
   otherSide: otherSideField('computer'),
-  resumeId: z.string().uuid().nullable().default(null).describe('The person\'s resume (resumes_list) that answers use as their background, in every meeting type. Left out, a new meeting takes the most recently changed one. A resume file the person gives: import it (resumes_import), write its content from the file with resumes_update (answers read the content; resumes_import with read has a model do it, paid), and give its id. null: the person wants none.'),
+  resumeId: z.string().uuid().nullable().default(null).describe('The person\'s resume (resumes_list) that answers use as their background, in every meeting type. Left out, a new meeting takes the most recently changed one, and a presentation none. A resume file the person gives: import it (resumes_import), write its content from the file with resumes_update (answers read the content; resumes_import with read has a model do it, paid), and give its id. null: the person wants none.'),
   translateInto: z.union([z.enum(TRANSLATION_LANGUAGES), z.literal(AUTO_TRANSLATION), z.literal(NO_TRANSLATION)]).nullable().optional()
     .describe('The live translation of the other side during this meeting, on whichever computer runs it: "auto" translates into the app\'s interface language there (use it when the person asks for translation); a language code only when the person names that language; "none" for no translation'),
   // Pocket hints beside the answers (server/pocket-hints.ts); a pocket meeting always shows them.
@@ -91,8 +100,16 @@ const describedText = (description: string) => text.describe(description);
 // Exported for the coding agents' description of each meeting type (agent/src/operations.ts `types`).
 export const sessionSetupSchema = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('general'), ...style }).strict(),
-  z.object({ mode: z.literal('research'), ...style }).strict(),
+  z.object({ mode: z.literal('research'), ...style,
+    myRole: z.enum(RESEARCH_ROLES).optional().describe('participant (default): takes part in a research discussion. interviewer: conducts a semi-structured user or qualitative research interview with live protocol tracking and probe anchors.'),
+    researchGoal: text.optional().describe('What this research interview aims to learn or validate.'),
+    protocol: text.optional().describe('Interview guide questions or topics, one per line or as Markdown headings/bullets.'),
+    participantProfile: text.optional().describe('Who the interviewee is (role, context, background).'),
+    durationMinutes: z.number().int().min(1).max(240).nullable().optional().describe('Planned interview duration in minutes for live pacing; null if unset.'),
+    proactivity: z.enum(INQUIRY_PROACTIVITIES).optional().describe('How selectively real-time probe anchors appear in interviewer stance: guided, balanced (default), or quiet.'),
+  }).strict(),
   z.object({ mode: z.literal('interview'), ...style,
+    myRole: z.enum(INTERVIEW_ROLES).optional().describe('candidate (default): being interviewed. interviewer: interviewing a candidate, with live protocol tracking and probe anchors.'),
     company: describedText('The company, as the person or the job posting names it.'),
     role: describedText('The job title, as in the posting or the invitation.'),
     // The field of the role (shared/interview-fields.ts); null until the person picks one or the role names one.
@@ -100,6 +117,9 @@ export const sessionSetupSchema = z.discriminatedUnion('mode', [
     round: z.enum(INTERVIEW_ROUNDS).default('screening').describe('What this round is, from the invitation or the person\'s words. screening (default): a recruiter or intro call. Examples: "second round, technical" → technical; live coding on CoderPad or LeetCode → coding; "design a URL shortener" → system-design; "tell me about a time" questions → behavioral; several interviewers at once → panel; the last round → final.'),
     interviewers: describedText('The interviewers\' names and roles, if the person or the invitation gives them.'),
     jobDescription: describedText('The job posting\'s text (responsibilities and requirements), from the file or page the person gives; leave it empty without one.'),
+    protocol: text.optional().describe('Interview rubric or questions to cover when interviewing a candidate.'),
+    durationMinutes: z.number().int().min(1).max(240).nullable().optional().describe('Planned duration in minutes when interviewing a candidate; null if unset.'),
+    proactivity: z.enum(INQUIRY_PROACTIVITIES).optional().describe('Probe proactivity when interviewing a candidate: guided, balanced (default), or quiet.'),
     answerStyle: z.enum(['star', 'concise', 'detailed']).default('concise').describe('The older form of responseStyle, used only when responseStyle is not given; set responseStyle instead.'),
   }).strict(),
   z.object({ mode: z.literal('meeting'), ...style,
@@ -107,6 +127,8 @@ export const sessionSetupSchema = z.discriminatedUnion('mode', [
     myRole: z.enum(MEETING_ROLES).default('participant').describe('The person\'s part. participant (default): attends and speaks when asked, as in a 1:1 or a client call. host: runs the meeting. presenter: reports or presents in it, such as their progress in a lab meeting or numbers in a review. observer: mostly listens.'),
     decisions: describedText('The decisions the meeting has to reach, if the person names any.'),
     goals: describedText('What the person wants from the meeting, in a line.'),
+    durationMinutes: z.number().int().min(1).max(240).nullable().optional().describe('Planned meeting duration in minutes; null if unset.'),
+    proactivity: z.enum(INQUIRY_PROACTIVITIES).optional().describe('Probe proactivity when hosting a meeting with an agenda: guided, balanced (default), or quiet.'),
   }).strict(),
   z.object({ mode: z.literal('media'), ...style,
     myRole: z.enum(MEDIA_ROLES).default('interviewee').describe('interviewee (default): the person is interviewed or a guest. interviewer: the person hosts or asks the questions.'),
@@ -117,12 +139,17 @@ export const sessionSetupSchema = z.discriminatedUnion('mode', [
     keyMessages: describedText('The points the person wants to get across, in their words, one per line.'),
     offLimitTopics: describedText('Topics the person wants to stay away from.'),
     questionOutline: describedText('Questions the host sent in advance.'),
+    durationMinutes: z.number().int().min(1).max(240).nullable().optional().describe('Planned interview duration in minutes; null if unset.'),
+    proactivity: z.enum(INQUIRY_PROACTIVITIES).optional().describe('Probe proactivity when acting as interviewer: guided, balanced (default), or quiet.'),
   }).strict(),
   z.object({ mode: z.literal('presentation'), ...style, otherSide: otherSideField(DEFAULT_OTHER_SIDE.presentation),
     title: describedText('The talk\'s title, from the person, the deck\'s first slide or the invitation.'),
     audience: describedText('Who listens: a thesis committee, the team, investors, a conference.'),
     abstract: describedText('What the talk covers, in a few sentences, from the person, the deck or the paper.'),
     durationMinutes: z.number().int().min(1).max(240).nullable().default(null).describe('The talk\'s length in minutes, as the person or the invitation gives it; the outline\'s minutes add up to it. null: not known.'),
+    // Kept only when chosen (as proactivity is), so a setup saved without them reads the same on earlier releases.
+    scriptUse: z.enum(TALK_SCRIPT_USES).optional().describe('How the person\'s draft script (talk_script) is used. draft (default): Prepped writes what to say on each slide from it, made natural to say aloud. verbatim: the script is shown exactly as written, slide by slide (its headings such as "## 3. Title" or "Slide 3" say which slide each part goes with; bracketed times such as [0:40–1:40] are left out), with no rewriting and no credits used. Choose verbatim when the person says they will read their script word for word or asks for it unchanged.'),
+    teleprompter: z.enum(TELEPROMPTER_STYLES).optional().describe('How the overlay shows what to say. paragraph (default): the slide\'s words as a paragraph in normal type, with what comes next below. large: a teleprompter in large type on one line sliding sideways, the word being said lit and followed as the person speaks, the sentence and the next one below in smaller type. lines: the same teleprompter as three or four lines of large type scrolling up. Choose large or lines when the person reads a script from a distance or asks for big text; when they are unsure, show the styles with the previews tool.'),
   }).strict(),
   z.object({ mode: z.literal('lecture'), ...style,
     title: describedText('The lecture\'s or course\'s title, from the person, the syllabus or the invitation.'),
