@@ -422,6 +422,13 @@ const prepOut = (prep: any) => prep && ({ status: prep.status, stale: prep.stale
   stopReason: prep.stopReason, creditsUsed: creditsForCost(prep.costMicro), progress: prep.progress, topics: prep.topicCount });
 // What a preparation started now is expected to use (POST /api/sessions/:id/prep/estimate), in credits.
 const estimateOut = (estimate: any) => estimate && { credits: creditsForCost(estimate.costMicro), projectGuidesToWrite: estimate.projects, files: estimate.files, model: estimate.readingModel };
+// A presentation whose script is now the one to read word for word shows it as written (setup.scriptUse verbatim), as the
+// preparation page does after a version is used again or written from a rehearsal (src/ScriptWorkbench.tsx).
+async function showAsWritten(client: Client, meetingId: string) {
+  const { session } = await client.request('GET', `/api/sessions/${meetingId}`);
+  if (session.setup?.mode !== 'presentation' || session.setup.scriptUse === 'verbatim') return;
+  await client.request('PATCH', `/api/sessions/${meetingId}`, { json: { setup: { ...session.setup, scriptUse: 'verbatim' } } });
+}
 // What an agent sees of a presentation's talk (server/talk.ts state): the outline with each section's slides, the deck's
 // slide titles, the draft script (its start, or all of it for talk_get), whether the desktop app follows the slides, and
 // what is written to say. With `said`, each section written also has what to say in it: its beats (the slide, the key
@@ -1336,6 +1343,66 @@ export const OPERATIONS: Operation[] = [
     description: 'Turns on or off whether the desktop app reads which slide is on the person\'s screen during the talk: each time the screen settles, a slide filling the screen is matched against the slides\' images on the computer (at once, for nothing), and anything else is read by the provider\'s low-cost model with screen support.',
     input: { meeting: uuid('meeting'), follow: z.enum(['on', 'off']).describe('on: follow the slides on screen; off: do not read the screen') },
     async run(context, input) { return talkOut((await (await context.client()).request('PUT', `/api/sessions/${input.meeting}/talk/follow`, { json: { follow: input.follow === 'on' } })).talk); },
+  }),
+  operation({
+    name: 'talk_versions', title: 'A presentation\'s script versions', effect: 'read', positional: 'meeting',
+    description: 'The versions of a presentation\'s script, newest first, as its preparation page lists them: each rehearsal keeps the version it showed (source shown), a version written from a rehearsal has source rehearsal and the rehearsal\'s id, and one used again has source restored with from. A version is the script as the talk shows it, with a heading for each slide ("## Slide 3. Title"). version gives that version\'s text, to compare two versions or read one to the person; export saves it as a Word (docx) or PDF file. talk_restore makes an earlier one the script again.',
+    input: { meeting: uuid('meeting'), version: z.number().int().min(1).optional().describe('A version\'s number: give its text'),
+      export: z.enum(['docx', 'pdf']).optional().describe('Save the version (version, default the newest) as this file type'),
+      output: z.string().min(1).optional().describe('File or folder to save the export to (default: the current folder)') },
+    async run(context, input) {
+      const client = await context.client();
+      const route = `/api/sessions/${input.meeting}/script/versions`;
+      const { versions } = await client.request('GET', route) as { versions: { number: number }[] };
+      if (input.export) {
+        const number = input.version ?? versions[0]?.number;
+        if (!number) throw new PreppedError('This presentation has no script version yet: give it a script (talk_script) or rehearse it.');
+        const file = await client.download(`${route}/${number}/export`, { format: input.export });
+        return filesOf(context).save(file.name ?? `script-v${number}.${input.export}`, file.data, file.type, input.output);
+      }
+      return { versions, ...(input.version ? { text: (await client.request('GET', `${route}/${input.version}`)).text } : {}) };
+    },
+  }),
+  operation({
+    name: 'talk_restore', title: 'Use an earlier script version', effect: 'write', positional: 'meeting',
+    description: 'Makes an earlier version of a presentation\'s script (talk_versions) the script again, shown as written (setup.scriptUse verbatim), as Use this version on its preparation page does. It is kept as a new version; nothing is lost.',
+    input: { meeting: uuid('meeting'), version: z.number().int().min(1).describe('The version\'s number') },
+    async run(context, input) {
+      const client = await context.client();
+      const result = await client.request('POST', `/api/sessions/${input.meeting}/script/versions/${input.version}/restore`, { json: {} });
+      await showAsWritten(client, input.meeting);
+      return { version: result.version, ...talkOut(result.talk) };
+    },
+  }),
+  operation({
+    name: 'talk_rehearsal', title: 'Compare a rehearsal with its script', effect: 'write', positional: 'rehearsal',
+    description: 'A held rehearsal of a presentation (meetings_get lists a meeting\'s rehearsals) read against the script version it showed, as the rehearsal\'s page shows it: for each slide the words said as written, left out, added and said differently, the speaking time (pauses of 2 s or more left out) against the planned time, the time the slide was on screen, the pauses, numbers on the slide never said, fillers, and whether the rehearsal reached the slide; and for the whole talk the speaking time, the share read as written and the rehearsal\'s length. notes and parts set the person\'s notes for the next version (talk_revise reads them): parts by the slide\'s index from 0, as the review lists them; a note given replaces that one, an empty one removes it.',
+    input: { rehearsal: uuid('rehearsal'), notes: z.string().max(2000).optional().describe('The person\'s note on the whole script'),
+      parts: z.record(z.string().regex(/^\d{1,3}$/), z.string().max(2000)).optional().describe('Notes on single parts, by index: {"0": "Keep the first sentence"}') },
+    async run(context, input) {
+      const client = await context.client();
+      const route = `/api/sessions/${input.rehearsal}/script/review`;
+      if (input.notes !== undefined || input.parts) {
+        const { notes } = await client.request('GET', route);
+        await client.request('PUT', `/api/sessions/${input.rehearsal}/script/notes`, { json: { general: input.notes ?? notes.general, parts: { ...notes.parts, ...input.parts } } });
+      }
+      return client.request('GET', route);
+    },
+  }),
+  operation({
+    name: 'talk_revise', title: 'Write the next script version from a rehearsal', effect: 'paid', positional: 'rehearsal',
+    description: 'Writes the next version of a presentation\'s script from one rehearsal (talk_rehearsal), with the meeting\'s model, as Write the next version from this rehearsal does: it keeps what the person said in their own words, drops what they left out unless a note keeps it, makes hard sentences simpler, brings each slide near its planned time at their pace, corrects terms speech recognition misheard, follows their notes, and keeps the slides the rehearsal did not reach as written. The result becomes the script, shown as written, and a new version (talk_versions). The presentation needs its slides. It uses credits: call it with estimate true first and tell the person what it is expected to use (credits; at most maximumCredits).',
+    input: { rehearsal: uuid('rehearsal'), estimate: z.boolean().optional().describe('Only say what writing would cost, writing nothing (default false)') },
+    async run(context, input) {
+      const client = await context.client();
+      const route = `/api/sessions/${input.rehearsal}/script/revise`;
+      const cost = (estimate: any) => ({ credits: creditsForCost(estimate.costMicro), maximumCredits: creditsForCost(estimate.maximumMicro) });
+      if (input.estimate) return { estimate: cost((await client.request('GET', route)).estimate) };
+      const { session } = await client.request('GET', `/api/sessions/${input.rehearsal}`);
+      const result = await client.request('POST', route, { json: {} });
+      await showAsWritten(client, session.rehearsalOf);
+      return { version: result.version, ...talkOut(result.talk) };
+    },
   }),
   operation({
     name: 'talk_previews', title: 'Show how a talk looks in the overlay', effect: 'read',
