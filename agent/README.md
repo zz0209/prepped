@@ -58,7 +58,7 @@ prepped meetings list --status planned
 prepped --help
 ```
 
-Every command prints JSON. A failure prints `{"error": …, "code": …}` on standard error and exits with 1. `prepped skill install` adds a Claude Code skill; `prepped skill agents-md` prints a section for a project's `AGENTS.md`.
+`prepped connect` shows a readable receipt in a terminal. Use `--text` to copy the receipt into a message or `--json` for structured output. Piping connect's output keeps JSON by default. A failure prints `{"error": …, "code": …}` on standard error and exits with 1. `prepped skill install` adds a Claude Code skill; `prepped skill agents-md` prints a section for a project's `AGENTS.md`.
 
 ## License
 

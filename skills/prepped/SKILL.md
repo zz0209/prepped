@@ -5,7 +5,7 @@ description: Set up and read the person's Prepped account (interview, meeting an
 
 # Prepped
 
-Prepped prepares people for interviews, meetings, presentations and media interviews from their material, and helps them live. You set things up in their account with the `prepped` command (or the same operations as MCP tools named `whoami`, `meetings_create`, `groups_create`, … when the Prepped MCP server is connected). Every command prints JSON; a failure prints `{"error": …}` on standard error with exit code 1.
+Prepped prepares people for interviews, meetings, presentations and media interviews from their material, and helps them live. You set things up in their account with the `prepped` command (or the same operations as MCP tools named `whoami`, `meetings_create`, `groups_create`, … when the Prepped MCP server is connected). Commands return JSON to a pipe. In an interactive terminal, `connect` displays a readable receipt. Use `connect --json` when parsing its response or `--text` to share the setup instructions. A failure prints `{"error": …}` on standard error with exit code 1.
 
 ## Before anything
 

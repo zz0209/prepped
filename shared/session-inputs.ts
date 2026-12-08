@@ -143,13 +143,16 @@ export const sessionSetupSchema = z.discriminatedUnion('mode', [
     proactivity: z.enum(INQUIRY_PROACTIVITIES).optional().describe('Probe proactivity when acting as interviewer: guided, balanced (default), or quiet.'),
   }).strict(),
   z.object({ mode: z.literal('presentation'), ...style, otherSide: otherSideField(DEFAULT_OTHER_SIDE.presentation),
+    teamPresentation: z.boolean().optional().describe('True for a shared presentation. The slide assignments apply in preparation, rehearsal and live use. False returns to the ordinary outline.'),
+    mySlides: z.array(z.number().int().min(1).max(300)).max(300).optional().describe('One-based deck pages the account holder presents, including nonconsecutive pages. All remaining numbered slides belong to teammates in a team presentation.'),
+    teammateAudio: z.enum(['microphone','system','both']).optional().describe('Where teammates are heard: microphone in the room (default), system in a computer call, or both for a mixed team. The account holder speaks into the microphone.'),
     title: describedText('The talk\'s title, from the person, the deck\'s first slide or the invitation.'),
     audience: describedText('Who listens: a thesis committee, the team, investors, a conference.'),
     abstract: describedText('What the talk covers, in a few sentences, from the person, the deck or the paper.'),
     durationMinutes: z.number().int().min(1).max(240).nullable().default(null).describe('The talk\'s length in minutes, as the person or the invitation gives it; the outline\'s minutes add up to it. null: not known.'),
     // Kept only when chosen (as proactivity is), so a setup saved without them reads the same on earlier releases.
     scriptUse: z.enum(TALK_SCRIPT_USES).optional().describe('How the person\'s draft script (talk_script) is used. draft (default): Prepped writes what to say on each slide from it, made natural to say aloud. verbatim: the script is shown exactly as written, slide by slide (its headings such as "## 3. Title" or "Slide 3" say which slide each part goes with; bracketed times such as [0:40–1:40] are left out), with no rewriting and no credits used. Choose verbatim when the person says they will read their script word for word or asks for it unchanged.'),
-    teleprompter: z.enum(TELEPROMPTER_STYLES).optional().describe('How the overlay shows what to say. paragraph (default): the slide\'s words as a paragraph in normal type, with what comes next below. large: a teleprompter in large type on one line sliding sideways, the word being said lit and followed as the person speaks, the sentence and the next one below in smaller type. lines: the same teleprompter as three or four lines of large type scrolling up. Choose large or lines when the person reads a script from a distance or asks for big text; when they are unsure, show the styles with the previews tool.'),
+    teleprompter: z.enum(TELEPROMPTER_STYLES).optional().describe('How the overlay shows what to say. In paragraph mode it shows the current slide text and what comes next. In large mode one line moves sideways with the speaker. In lines mode the current line stays in the middle. Resize the window to see more text or use the font controls to change the text size. Choose large or lines for reading from a distance. The previews tool shows the available styles.'),
   }).strict(),
   z.object({ mode: z.literal('lecture'), ...style,
     title: describedText('The lecture\'s or course\'s title, from the person, the syllabus or the invitation.'),
@@ -168,6 +171,16 @@ export const sessionSetupSchema = z.discriminatedUnion('mode', [
 } }));
 
 export type SessionSetup = z.infer<typeof sessionSetupSchema>;
+
+export function teamSlides(setup:SessionSetup):number[]|undefined {
+  return setup.mode==='presentation'&&setup.teamPresentation ? setup.mySlides??[] : undefined;
+}
+
+export function audioLocation(setup:SessionSetup):OtherSide {
+  if(setup.mode==='presentation'&&setup.teamPresentation)
+    return (setup.teammateAudio??'microphone')==='microphone'?'nearby':'computer';
+  return setup.otherSide;
+}
 
 /**
  * What an ended meeting shows of how the person spoke (server/session-stats.ts). In an interview, a talk or a media

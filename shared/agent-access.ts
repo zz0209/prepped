@@ -40,6 +40,7 @@ export const AGENT_TOKEN_PATTERN = /^prepped_[A-Za-z0-9_-]{43}$/;
 export const AGENT_BEARER_PATTERN = /^Bearer prepped_[A-Za-z0-9_-]{43}$/;
 
 export type AgentTokenSummary = {
+  connectionCode: string;
   id: string; name: string; hint: string; scopes: AgentScope[];
   createdAt: string; expiresAt: string | null; lastUsedAt: string | null; lastUsedBy: string | null;
   /** The tool it is for (shared/agent-clients.ts), null when not known. */
@@ -49,6 +50,7 @@ export type AgentTokenSummary = {
 };
 
 export type AgentAccessAuditEntry = {
+  connectionCode: string;
   id: string;
   tokenId: string;
   tokenName: string;

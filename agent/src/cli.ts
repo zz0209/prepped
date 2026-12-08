@@ -13,8 +13,8 @@ import { connect, disconnect } from './connect.js';
 import { AGENT_TOKEN_PATTERN } from '../../shared/agent-access.js';
 
 // The `prepped` command: every operation of src/operations.ts as `prepped <area> <action>`, plus connect, disconnect,
-// login, logout, mcp and skill. Output is JSON on standard output; a failure is JSON on standard error with exit code 1,
-// and connect's progress is plain lines on standard error.
+// login, logout, mcp and skill. Connect formats its receipt for the terminal and reports progress on standard error.
+// Other operations return JSON. Failures use standard error and exit code 1.
 
 // The skill's files beside the command, found when the skill command runs: the online service's CommonJS bundle loads
 // this module for `failure` alone and has no import.meta.url.
@@ -101,7 +101,7 @@ function generalHelp(): string {
     '  prepped connect --url <web address>               Prepped on the web',
     '      --name "<your name as a tool>" names it yourself; --paid also asks to start paid work, such as preparing a meeting;',
     '      --no-open prints the web page instead of opening it; --wait <seconds> (100) ends the wait, and the same command',
-    '      run again continues the request',
+    '      run again continues the request. Use --json for structured output or --text for a readable copy.',
     '  prepped disconnect --name "<…>"                   end that connection and its key', '',
     'Or sign in with an access key from Prepped (Settings › Connections):',
     '  prepped login --desktop --token <token>             the Prepped desktop app on this computer',
@@ -112,7 +112,7 @@ function generalHelp(): string {
     '  prepped mcp [--connection <name>]     Run the MCP server (standard input and output)',
     '  prepped skill install [--dir <dir>]   Install the Claude Code skill (default ~/.claude/skills/prepped)',
     '  prepped skill print | agents-md       Print the skill, or a section for AGENTS.md', '',
-    'Run prepped <command> --help for its options. Output is JSON.',
+    'Run prepped <command> --help for its options. Output is JSON except for connect in an interactive terminal.',
   ].join('\n');
 }
 
@@ -162,6 +162,26 @@ async function skill(args: string[], output: Output) {
   return { installed: path.join(dir, 'SKILL.md') };
 }
 
+function connectionReceipt(result:Awaited<ReturnType<typeof connect>>):string {
+  if (!('connected' in result)) return [
+    `Waiting for approval · ${result.tool}`, '', ...result.next,
+  ].join('\n');
+  const {connected, tool, connection, next, mcpServer} = result;
+  const paid = connected.permissions.includes('paid');
+  return [
+    `Connected to Prepped · ${tool}`,
+    `Account      ${connected.user.email}`,
+    `Connection   ${connection}`,
+    `Permissions  ${connected.permissions.filter(scope=>scope!=='paid').join(', ')}`,
+    `Credits      ${paid ? 'Paid work allowed' : 'Paid work disabled'}`,
+    '', 'Set up your AI tool',
+    'Add the prepped server to your user settings. Replace any earlier prepped entry.',
+    'Restart the tool or open a new session to use the connection.', '',
+    ...next.slice(1).map(line => line.replace(': ', '\n  ')),
+    '', 'MCP server', `  Name     ${mcpServer.name}`, `  Command  ${[mcpServer.command,...mcpServer.args].join(' ')}`,
+  ].join('\n');
+}
+
 /** Runs one command line; returns the exit code. */
 export async function runCli(argv: string[], output: Output): Promise<number> {
   const userAgent = `prepped-cli/${version}`;
@@ -171,7 +191,13 @@ export async function runCli(argv: string[], output: Output): Promise<number> {
     if (!first || first === '--help' || first === '-h' || first === 'help') { output.out(generalHelp()); return 0; }
     if (first === '--version' || first === 'version') { output.out(version); return 0; }
     if ((first === 'connect' || first === 'disconnect') && (argv.includes('--help') || argv.includes('-h'))) { output.out(generalHelp()); return 0; }
-    if (first === 'connect') { print(await connect(argv.slice(1), userAgent, line => output.err(line))); return 0; }
+    if (first === 'connect') {
+      const result = await connect(argv.slice(1), userAgent, line => output.err(line));
+      if (argv.includes('--text') || (process.stdout.isTTY && !argv.includes('--json'))) {
+        output.out(connectionReceipt(result));
+      } else print(result);
+      return 0;
+    }
     if (first === 'disconnect') { print(await disconnect(argv.slice(1), userAgent)); return 0; }
     if (first === 'login') { print(await login(argv.slice(1), userAgent)); return 0; }
     if (first === 'logout') { print({ signedOut: await forget(), file: configPath(), note: 'The access key still works until you disconnect it in Prepped: Settings › Connections.' }); return 0; }

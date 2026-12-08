@@ -8,12 +8,12 @@
     "url": "https://github.com/zz0209/prepped",
     "source": "github"
   },
-  "version": "0.42.17",
+  "version": "0.42.22",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "prepped",
-      "version": "0.42.17",
+      "version": "0.42.22",
       "transport": {
         "type": "stdio"
       }

@@ -114,7 +114,8 @@ export function mcpServerFor(name: string) {
 
 export async function connect(args: string[], userAgent: string, note: Notes) {
   const { values } = parseArgs({ args, options: { name: { type: 'string' }, url: { type: 'string' }, paid: { type: 'boolean' }, 'data-dir': { type: 'string' },
-    'no-open': { type: 'boolean' }, wait: { type: 'string' } }, strict: true });
+    'no-open': { type: 'boolean' }, wait: { type: 'string' }, json: { type: 'boolean' }, text: { type: 'boolean' } }, strict: true });
+  if (values.json && values.text) throw new PreppedError('Choose one output format: --text or --json.', null, 'INVALID_INPUT');
   if (values.name !== undefined && (!values.name.trim() || values.name.trim().length > 80)) throw new PreppedError('Give --name with your own name as a tool (at most 80 characters), such as --name "Gemini CLI".', null, 'INVALID_INPUT');
   if (values.url && values['data-dir']) throw new PreppedError('Give --url (Prepped on the web) or --data-dir (a desktop app\'s data folder), not both.', null, 'INVALID_INPUT');
   const waitS = values.wait === undefined ? DEFAULT_WAIT_S : Number(values.wait);
@@ -158,7 +159,7 @@ export async function connect(args: string[], userAgent: string, note: Notes) {
   const target: Target = { token, ...service };
   const api = new Client(target);
   api.userAgent = userAgent;
-  const me = await api.request<{ user: unknown; token: { scopes: string[] }; service: unknown }>('GET', '/api/agent/me');
+  const me = await api.request<{ user: {email:string}; token: { scopes: string[] }; service: unknown }>('GET', '/api/agent/me');
   // A connection under the same name is this tool connecting again: its earlier key ends.
   const earlier = await readConnection(name);
   const replaced = earlier && earlier.token !== token && sameService(earlier, target) ? await revoke({ ...target, token: earlier.token }, userAgent) : false;
