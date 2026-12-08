@@ -120,7 +120,7 @@ export async function resolveTarget(): Promise<Target> {
   if (process.env.PREPPED_CONNECTION) {
     const name = process.env.PREPPED_CONNECTION.trim();
     const connection = await readConnection(name);
-    if (!connection) throw new Error(`This tool's connection to Prepped (${connectionPath(name)}) is gone. Connect it again: in Prepped, Settings › Connections, or run npx -y prepped@latest connect.`);
+    if (!connection) throw new Error(`This tool's connection to Prepped (${connectionPath(name)}) is gone. Its authorization file is missing. Run npx -y prepped@latest connect --name "${name}" yourself on this computer. Show the approval code to the person; if the result is waiting, repeat the same command. Then retry the original tool call using this same named connection. A version update alone needs no new authorization.`);
     if (connection.url) return { token: connection.token, url: connection.url.replace(/\/+$/, ''), desktop: null };
     return desktopTarget(connection.token, connection.desktop!.dataDir);
   }

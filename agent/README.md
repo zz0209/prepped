@@ -10,7 +10,9 @@ The tool reads the file, picks the meeting type and its fields, and creates the 
 
 ## Connect
 
-**Claude Code, Codex or Cursor, with the desktop app.** In Prepped, open **Settings › Connections** and click **Connect** next to the tool. Restart the tool, or open a new session in it. Prepped writes itself into the tool's MCP settings and runs the server with its own runtime, so there is nothing else to install.
+**First connection on the desktop.** In Prepped, open **Settings › Connections** and click **Connect** next to your tool. Reload its MCP server list to see Prepped. The desktop app supplies the runtime and keeps the authorization across updates.
+
+If Antigravity reports a missing `antigravity.json`, have it run `npx -y prepped@latest connect --name antigravity` on the same computer. Approve the displayed code in Prepped. Antigravity can then retry the original call using its existing MCP settings.
 
 **Any other agent.** Ask it to run:
 

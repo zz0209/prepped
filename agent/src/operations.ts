@@ -89,6 +89,16 @@ const language = z.enum(LANGUAGE_CODES).describe('Language code, or auto');
 const answerLanguage = language.describe('The language Prepped answers in. auto (default): the language of each question. A code when the person wants every answer in one language whatever is spoken, such as "answer in Chinese" → zh.');
 // A meeting's own switches (server/app-core.ts PATCH /api/sessions/:id).
 const agentAccessField = z.enum(AGENT_ACCESS_LEVELS).optional().describe('Privacy boundary for connected AI tools: full (default), summary_only (metadata and notes only; raw transcript and documents withheld), or hidden (completely invisible to agents). Agents can tighten this setting when asked, but can never relax it.');
+const prepControls = {
+  preparationBy: z.enum(['prepped','agent']).optional().describe('Who prepares this meeting. prepped uses the Prepped model. agent means you prepare the requested material yourself and attach the result.'),
+  preparationTiming: z.enum(['scheduled','manual','now']).optional().describe('When Prepped prepares: scheduled follows account settings; manual waits for an explicit start; now uses credits as soon as material is indexed. For now, call prep_wait until ready or blocked.'),
+};
+async function checkPrepControls(client:Client,input:{preparationBy?:string;preparationTiming?:string}){
+  if (!input.preparationBy && !input.preparationTiming) return;
+  const {service,token}=await client.request('GET','/api/agent/me');
+  if (!service.meetingPreparationControls) throw new PreppedError('Update the Prepped service for this connection to use per-meeting preparation settings. Keep the existing authorization.',409,'PREPARATION_SETTINGS_UNAVAILABLE');
+  if (input.preparationTiming==='now' && input.preparationBy!=='agent' && token && !token.scopes.includes('paid')) throw new PreppedError('Immediate Prepped preparation requires the paid permission for this connection.',403,'MISSING_PAID_SCOPE');
+}
 const meetingSwitches = {
   answers: z.enum(ANSWER_MODES).optional().describe('When Prepped answers during the meeting. judged (default): the turns that need an answer, right for most meetings. manual: only when the person asks for one ("only when I press the button"). every: each turn of the other side, when nearly every turn is a question for the person (a rapid-fire mock interview).'),
   keepRecord: z.boolean().optional().describe('Keep the meeting\'s transcript and answers after the app closes (default true). false when the person says the meeting is confidential or not to keep a record.'),
@@ -96,7 +106,8 @@ const meetingSwitches = {
   speed: z.enum(['standard', 'ultrafast']).optional().describe('How fast the provider serves the meeting\'s answers: standard (default), or ultrafast on supported OpenAI models. Ultrafast uses more credits for each answer and raises an existing meeting limit to at least 150 credits unless limitCredits is given. Choose it only when the person asks for faster answers and accepts the credits it uses. Another model returns to standard.'),
   reasoning: z.enum(['default', ...ANSWER_EFFORTS]).optional().describe('How long the meeting\'s model thinks before each answer. default: the model\'s own, the quickest it answers well at; leave it unless the person asks. none, low, medium or high: more thinking weighs more before answering, and its first words come seconds later and use more credits. Choose medium or high only when the person asks for the model to think before it answers; a model without that level uses the nearest higher one it has.'),
 };
-const switchesOf = (input: { answers?: string; keepRecord?: boolean; limitCredits?: number | null; speed?: string; reasoning?: string; agentAccess?: string }) => ({
+const switchesOf = (input: { answers?: string; keepRecord?: boolean; limitCredits?: number | null; speed?: string; reasoning?: string; agentAccess?: string; preparationBy?:string; preparationTiming?:string }) => ({
+  ...(input.preparationBy ? {preparationBy:input.preparationBy} : {}), ...(input.preparationTiming ? {preparationTiming:input.preparationTiming} : {}),
   ...(input.answers ? { answerMode: input.answers } : {}), ...(input.keepRecord !== undefined ? { saveHistory: input.keepRecord } : {}),
   ...(input.limitCredits !== undefined ? { sessionLimitMicro: input.limitCredits === null ? NO_MEETING_LIMIT_MICRO : costForCredits(input.limitCredits) } : {}), ...(input.speed ? { serviceTier: input.speed } : {}),
   ...(input.reasoning ? { reasoningEffort: input.reasoning === 'default' ? null : input.reasoning } : {}),
@@ -384,9 +395,17 @@ const PREPARED_HERE = 'Prepped prepares this meeting by itself on this computer.
 const PREPARED_ONLINE = 'Prepped prepares this meeting by itself online. It reads the material and gathers facts and sources for likely topics. Nothing has to stay open on this computer. prep_status shows its progress.';
 /** For a planned meeting that Prepped is about to prepare, or is preparing (server/auto-prep.ts): where the preparation
  * runs, in the desktop app on this computer (a local service) or online, and what it needs. */
-async function preparation(client: Client, sessionId: string | null | undefined): Promise<{ tellThePerson?: string[] }> {
+async function preparation(client: Client, sessionId: string | null | undefined, monitor=false): Promise<{ tellThePerson?: string[]; nextTool?:{name:string;arguments:{meeting:string}}; preparationState?:string; monitoring?:unknown }> {
   if (!sessionId) return {};
-  const { auto } = await client.request('GET', `/api/sessions/${sessionId}/auto-prep`) as { auto: { state: string } };
+  const { auto, preparationBy, preparationTiming } = await client.request('GET', `/api/sessions/${sessionId}/auto-prep`);
+  if (preparationBy==='agent') return {tellThePerson:['The connected agent is responsible for preparing and attaching the requested work.']};
+  if (preparationTiming==='now') {
+    const monitoring=monitor ? await waitForPreparation(client,sessionId,5) : undefined;
+    const nextTool={name:'prep_wait',arguments:{meeting:sessionId}};
+    if (monitoring?.status==='blocked') return {preparationState:monitoring.reason,monitoring};
+    if (monitoring?.status==='ready') return {preparationState:'ready',monitoring};
+    return {preparationState:auto.state,monitoring,nextTool};
+  }
   if (!['waiting', 'indexing', 'running'].includes(auto.state)) return {};
   const { service } = await client.request('GET', '/api/agent/me') as { service: { mode: 'local' | 'hosted' } };
   return { tellThePerson: [service.mode === 'local' ? PREPARED_HERE : PREPARED_ONLINE] };
@@ -422,6 +441,26 @@ const prepOut = (prep: any) => prep && ({ status: prep.status, stale: prep.stale
   stopReason: prep.stopReason, creditsUsed: creditsForCost(prep.costMicro), progress: prep.progress, topics: prep.topicCount });
 // What a preparation started now is expected to use (POST /api/sessions/:id/prep/estimate), in credits.
 const estimateOut = (estimate: any) => estimate && { credits: creditsForCost(estimate.costMicro), projectGuidesToWrite: estimate.projects, files: estimate.files, model: estimate.readingModel };
+async function waitForPreparation(client:Client,meeting:string,waitSeconds:number) {
+  const deadline=Date.now()+waitSeconds*1000;
+  while(true) {
+    const {auto,preparationBy,preparationTiming}=await client.request('GET',`/api/sessions/${meeting}/auto-prep`);
+    const {prep,inUse}=await client.request('GET',`/api/sessions/${meeting}/prep`);
+    const run=prepOut(prep);
+    if (run?.status==='ready' && inUse?.current && auto.state!=='indexing' && preparationBy!=='agent') return {status:'ready' as const,preparation:run};
+    const active=run && ['reading','drafting','embedding'].includes(run.status);
+    const pending=['waiting','running','indexing','ready','elsewhere','live-meeting'].includes(auto.state);
+    if (!active && (preparationBy!=='prepped'||preparationTiming!=='now'||!pending)) {
+      const resume=run?.status==='error' && run.error?.includes('Resume preparation to rewrite');
+      return {status:'blocked' as const,reason:auto.state,automatic:auto,preparation:run,
+        ...(auto.state==='no-material'?{instruction:'Attach the requested material, then call prep_wait.'}:{}),
+        ...(resume?{recoveryTool:{name:'prep_resume',arguments:{meeting}}}:{})};
+    }
+    const remaining=deadline-Date.now();
+    if (remaining<=0) return {status:'monitoring' as const,automatic:auto,preparation:run,nextTool:{name:'prep_wait',arguments:{meeting}}};
+    await new Promise(resolve=>setTimeout(resolve,Math.min(remaining,2500)));
+  }
+}
 // A presentation whose script is now the one to read word for word shows it as written (setup.scriptUse verbatim), as the
 // preparation page does after a version is used again or written from a rehearsal (src/ScriptWorkbench.tsx).
 async function showAsWritten(client: Client, meetingId: string) {
@@ -938,12 +977,13 @@ export const OPERATIONS: Operation[] = [
     description: 'Creates a planned meeting with its type, time, purpose, participants, setup fields, instructions, switches (when to answer, keeping its record, its spending limit, the provider\'s speed, how long the model thinks before answering, whether this computer reads the shared screen from its start) and material (up to 8 documents; a folder of more goes in with projects_add). In a group, it starts from the group\'s setup. A repeating group makes its meetings itself: its next one is groups_get nextMeeting (a meeting of it that was not held moves on to the next time), so change that one with meetings_update; a second meeting of the group on the same day is refused. Choose each option from the person\'s words and files, leave the others to their defaults, and afterwards tell the person each choice and why; a meeting in their calendar is made with calendar_setup instead.',
     input: { title: z.string().min(1).max(120), type: type.optional(), start: start.optional(), timeZone: timeZone.optional(), purpose: purpose.optional(),
       participants: participants.optional(), instructions: instructions.optional(), setup: setup.optional(), group: uuid('group').optional().describe('Put the meeting in this session group. A repeating group makes its meetings itself: prepare its next meeting (groups_get nextMeeting) with meetings_update rather than creating another.'),
-      model: model.optional(), language: answerLanguage.optional(), ...meetingSwitches, agentAccess: agentAccessField, readScreen: readScreen.optional(), ...materialInput },
+      model: model.optional(), language: answerLanguage.optional(), ...meetingSwitches, ...prepControls, agentAccess: agentAccessField, readScreen: readScreen.optional(), ...materialInput },
     async run(context, input) {
       const material = await readMaterial(context, input);
       roomFor(0, material);
       const client = await context.client();
       // In a group of the same type, the given fields go over the group's setup, as the app's form starts from it.
+      await checkPrepControls(client,input);
       const found = input.group ? await client.request('GET', `/api/groups/${input.group}`) as { group: { mode: SessionMode; setup: Record<string, unknown>; recurrence: { timeZone: string } | null; followsCalendar?: boolean }; sessions: (GroupMeeting & { title: string })[] } : undefined;
       const group = found?.group;
       const scheduledAt = input.start ? instant(input.start, zoneOf(context, input.timeZone)) : null;
@@ -955,16 +995,18 @@ export const OPERATIONS: Operation[] = [
       }
       const mode = input.type ?? group?.mode ?? 'general';
       const meetingSetup = input.setup && (group?.mode === mode ? mergedSetup(group, mode, input.setup) : await withNewestResume(client, { ...input.setup, mode }));
+      const afterMaterial=input.preparationTiming==='now' && input.preparationBy!=='agent' && (material.parts.length+material.urls.length)>0;
       const { session } = await client.request('POST', '/api/sessions', { json: {
-        title: input.title, mode, ...(scheduledAt ? { scheduledAt } : {}), ...(input.purpose ? { purpose: input.purpose } : {}),
+        title: input.title, mode, preparationBy:input.preparationBy, preparationTiming:afterMaterial?'manual':input.preparationTiming, ...(scheduledAt ? { scheduledAt } : {}), ...(input.purpose ? { purpose: input.purpose } : {}),
         ...(input.participants ? { participants: input.participants } : {}), ...(input.group ? { groupId: input.group } : {}), ...(input.model ? { model: input.model } : {}),
         ...(input.language ? { language: input.language } : {}), ...(meetingSetup ? { setup: meetingSetup } : {}),
       } });
-      const later = { ...(input.instructions ? { instructions: input.instructions } : {}), ...switchesOf(input) };
-      const meeting = Object.keys(later).length ? await changeMeeting(client, session.id, later) : session;
+      const later = { ...(input.instructions ? { instructions: input.instructions } : {}), ...switchesOf({...input,preparationBy:undefined,preparationTiming:undefined}) };
       const screen = input.readScreen === undefined ? {} : { readScreen: await setReadScreen(client, session.id, input.readScreen) };
       const documents = (await attach(client, `/api/sessions/${session.id}`, material)).map(documentOut);
-      return { meeting: { ...meetingOut(meeting), ...screen }, documents, ...await preparation(client, session.id) };
+      const change=afterMaterial?{...later,preparationTiming:'now'}:later;
+      const meeting = Object.keys(change).length ? await changeMeeting(client, session.id, change) : session;
+      return { meeting: { ...meetingOut(meeting), ...screen }, documents, ...await preparation(client, session.id,true) };
     },
   }),
   operation({
@@ -972,13 +1014,14 @@ export const OPERATIONS: Operation[] = [
     description: 'Changes a meeting\'s title, type, time, purpose, participants, instructions, setup fields (only those given; responseStyle fields go over the saved ones), group, model, language, switches (when to answer, keeping its record, its spending limit, the provider\'s speed, how long the model thinks before answering, agentAccess privacy level, whether this computer reads the shared screen from its start), and optionally attaches material (files, urls, text) in the same call. start null removes its time; group puts it in a group (a meeting made apart joins its series this way), null takes it out. Change what the person asks for and what their new words or files show, by the same rules as meetings_create, and tell them what changed.',
     input: { meeting: uuid('meeting'), title: z.string().min(1).max(120).optional(), type: type.optional(), start: start.nullable().optional(), timeZone: timeZone.optional(),
       purpose: purpose.optional(), participants: participants.optional(), instructions: instructions.optional(), setup: setup.optional(),
-      group: uuid('group').nullable().optional(), model: model.optional(), language: answerLanguage.optional(), ...meetingSwitches, agentAccess: agentAccessField, readScreen: readScreen.optional(), ...materialInput },
+      group: uuid('group').nullable().optional(), model: model.optional(), language: answerLanguage.optional(), ...meetingSwitches, ...prepControls, agentAccess: agentAccessField, readScreen: readScreen.optional(), ...materialInput },
     async run(context, input) {
       const material = await readMaterial(context, input);
       const client = await context.client();
       const detail = await client.request('GET', `/api/sessions/${input.meeting}`);
       const session = detail.session;
       if (material.parts.length + material.urls.length > 0) roomFor((detail.documents ?? []).length, material);
+      if(input.preparationBy||input.preparationTiming) await checkPrepControls(client,{preparationBy:input.preparationBy??session.preparationBy,preparationTiming:input.preparationTiming});
       const screen = input.readScreen === undefined ? {} : { readScreen: await setReadScreen(client, input.meeting, input.readScreen) };
       const mode = input.type ?? session.mode;
       const change = {
@@ -989,11 +1032,14 @@ export const OPERATIONS: Operation[] = [
         ...(input.model ? { model: input.model } : {}), ...(input.language ? { language: input.language } : {}),
         ...(input.setup ? { setup: mergedSetup(session, mode, input.setup) } : {}), ...switchesOf(input),
       };
-      const changed = Object.keys(change).length ? await changeMeeting(client, input.meeting, change) : session;
+      const deferNow=input.preparationTiming==='now' && (material.parts.length+material.urls.length)>0 && session.preparationTiming!=='now';
+      if (deferNow) change.preparationTiming='manual';
+      let changed = Object.keys(change).length ? await changeMeeting(client, input.meeting, change) : session;
       const documents = material.parts.length + material.urls.length > 0
         ? (await attach(client, `/api/sessions/${input.meeting}`, material)).map(documentOut)
         : undefined;
-      return { meeting: { ...meetingOut(changed), ...screen }, ...(documents ? { documents } : {}), ...await preparation(client, input.meeting) };
+      if (deferNow) changed=await changeMeeting(client,input.meeting,{preparationTiming:'now'});
+      return { meeting: { ...meetingOut(changed), ...screen }, ...(documents ? { documents } : {}), ...await preparation(client, input.meeting,true) };
     },
   }),
   operation({
@@ -1229,6 +1275,14 @@ export const OPERATIONS: Operation[] = [
 
   // Preparation
   operation({
+    name:'prep_wait', title:'Wait for meeting preparation', effect:'read', positional:'meeting',
+    description:'Wait for immediate Prepped preparation, including project indexing. Returns ready only for current material. While monitoring, invoke the returned nextTool until ready or blocked. Safe to call again after reconnecting.',
+    input:{meeting:uuid('meeting'),waitSeconds:z.number().int().min(0).max(25).default(20).describe('Maximum seconds in this call; 0 reads once.')},
+    async run(context,input) {
+      return waitForPreparation(await context.client(),input.meeting,input.waitSeconds);
+    },
+  }),
+  operation({
     name: 'prep_status', title: 'Preparation state', effect: 'read', positional: 'meeting',
     description: 'Whether a meeting is prepared: the run\'s state and progress (project guides, topics with their facts, holding lines), the credits it used, whether it is older than the material (stale), the credits a run started now is expected to use (estimate.credits), and what automatic preparation will do (automatic; state elsewhere: another computer of the account prepares it, named by preparedOn: the one with the meeting\'s project folders, else the one it was made on, which steps in when nothing started 15 minutes after the preparation was due).',
     input: { meeting: uuid('meeting') },
@@ -1251,6 +1305,16 @@ export const OPERATIONS: Operation[] = [
       const { estimate } = await client.request('POST', `/api/sessions/${input.meeting}/prep/estimate`, { json: { model: chosen } });
       const { prep } = await client.request('POST', `/api/sessions/${input.meeting}/prep`, { json: { model: chosen } });
       return { preparation: prepOut(prep), estimate: estimateOut(estimate), ...await preparation(client, input.meeting) };
+    },
+  }),
+  operation({
+    name:'prep_resume',title:'Resume meeting preparation',effect:'paid',positional:'meeting',
+    description:'Continue a stopped preparation from its saved work. After correcting the reported problem, use this instead of starting a new run. Follow up with prep_wait.',
+    input:{meeting:uuid('meeting')},
+    async run(context,input){
+      const client=await context.client();
+      const {prep}=await client.request('POST',`/api/sessions/${input.meeting}/prep/resume`);
+      return {preparation:prepOut(prep),nextTool:{name:'prep_wait',arguments:{meeting:input.meeting}}};
     },
   }),
   operation({
@@ -1444,11 +1508,12 @@ export const OPERATIONS: Operation[] = [
     description: 'Makes a planned Prepped meeting from a calendar event (its time, title, description, guests and call link), following the event when it moves. Optionally sets purpose, participants, instructions, setup, language, agentAccess and attaches material (files, urls, text) in the same single call. keepSeries puts every occurrence of a repeating event into one session group.',
     input: { event: z.string().min(1).max(600).describe('The event\'s key from calendar_events'), type: type.optional().describe('Meeting type (default: the type the event looks like)'),
       keepSeries: z.boolean().optional(), purpose: purpose.optional(), participants: participants.optional(), instructions: instructions.optional(),
-      setup: setup.optional(), language: answerLanguage.optional(), ...meetingSwitches, agentAccess: agentAccessField, ...materialInput },
+      setup: setup.optional(), language: answerLanguage.optional(), ...meetingSwitches, ...prepControls, agentAccess: agentAccessField, ...materialInput },
     async run(context, input) {
       const material = await readMaterial(context, input);
       roomFor(0, material);
       const client = await context.client();
+      await checkPrepControls(client,input);
       const { session } = await client.request('POST', `/api/calendar/events/${encodeURIComponent(input.event)}/meeting`, { json: { ...(input.type ? { mode: input.type } : {}), ...(input.keepSeries ? { keepSeries: true } : {}) } });
       const mode = input.type ?? session.mode;
       const change = {
@@ -1459,11 +1524,14 @@ export const OPERATIONS: Operation[] = [
         ...(input.setup ? { setup: mergedSetup(session, mode, input.setup) } : {}),
         ...switchesOf(input),
       };
-      const updated = Object.keys(change).length ? await changeMeeting(client, session.id, change) : session;
+      const deferNow=input.preparationTiming==='now' && (material.parts.length+material.urls.length)>0 && session.preparationTiming!=='now';
+      if (deferNow) change.preparationTiming='manual';
+      let updated = Object.keys(change).length ? await changeMeeting(client, session.id, change) : session;
       const documents = material.parts.length + material.urls.length > 0
         ? (await attach(client, `/api/sessions/${session.id}`, material)).map(documentOut)
         : undefined;
-      return { meeting: meetingOut(updated), ...(documents ? { documents } : {}), ...await preparation(client, session.id) };
+      if (deferNow) updated=await changeMeeting(client,session.id,{preparationTiming:'now'});
+      return { meeting: meetingOut(updated), ...(documents ? { documents } : {}), ...await preparation(client, session.id,true) };
     },
   }),
   operation({

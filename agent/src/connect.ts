@@ -102,7 +102,7 @@ export function mcpServerFor(name: string) {
   return {
     mcpServer: { name: 'prepped', ...server },
     next: [
-      'Add this MCP server to your own MCP settings, named prepped, for every project (user level), replacing an earlier prepped entry. Then tell the person to restart you, or to start a new session, so the Prepped tools appear.',
+      `If your existing Prepped MCP entry already uses the connection "${name}", keep it and retry your original tool call now. For first setup, add the entry below at user level, then reload the MCP server in your client.`,
       `Claude Code: claude mcp add --scope user prepped -- ${line}`,
       `Codex: codex mcp add prepped -- ${line}`,
       `Cursor: under "mcpServers" in ${path.join(home, '.cursor', 'mcp.json')}.`,
